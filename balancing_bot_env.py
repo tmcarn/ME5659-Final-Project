@@ -93,8 +93,10 @@ class PyClopsEnv():
         dt = self.model.opt.timestep
 
         # Forward position & velocity (average of both wheels)
-        x = WHEEL_RADIUS * (right_pos + left_pos) / 2.0
-        dx = WHEEL_RADIUS * (right_vel + left_vel) / 2.0
+        # x = WHEEL_RADIUS * (right_pos + left_pos) / 2.0
+        # dx = WHEEL_RADIUS * (right_vel + left_vel) / 2.0
+        x = self.data.qpos[0]
+        dx = self.data.qvel[0]
 
         # Pitch from complementary filter
         theta, dtheta = self.estimate_pitch(accel, gyro, dt)
@@ -169,7 +171,7 @@ class PIDController:
         self.integral = 0.0
         self.prev_error = 0.0
  
-    def compute(self, error, dt):
+    def compute(self, error, dt, measurement_rate = None):
         if dt <= 0:
             return 0.0
  
@@ -178,7 +180,12 @@ class PIDController:
         # Anti-windup clamp
         self.integral = np.clip(self.integral, -self.limit / self.ki if self.ki != 0 else 0,
                                                 self.limit / self.ki if self.ki != 0 else 0)
-        derivative = (error - self.prev_error) / dt
+        if measurement_rate is not None:
+            derivative = -measurement_rate
+        else:
+            derivative = (error - self.prev_error) / dt
+        
+        # derivative = (error - self.prev_error) / dt
         self.prev_error = error
  
         output = self.kp * error + self.ki * self.integral + self.kd * derivative
@@ -194,9 +201,11 @@ if __name__ == "__main__":
     x_des = np.array([0.0, 0.0, 0.0, 0.0])
     K = np.array([1.4142, -2.2646, 2.5880, -1.2551])
     # controller = LQRController(env)
-    controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
-
-    theta_des = 0.0  # Desired pitch angle
+    # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
+    # theta_des = 0.0  # Desired pitch angle
+    
+    position_controller = PIDController(kp = 0.5, ki = 0.0, kd = 0.5, limit = 0.15)
+    pitch_controller = PIDController(kp = 20.0, ki = 5.0, kd = 2.0, limit = 5.0)
 
     # --- Main loop ---
     with mujoco.viewer.launch_passive(model, data) as viewer:
@@ -210,16 +219,22 @@ if __name__ == "__main__":
             # Read sensors and compute control
             state = env.estimate_state()
 
-            F = env.lqr_control(state, x_des, K)
+            # F = env.lqr_control(state, x_des, K)
 
             # u = controller.compute_control(state, x_des, K)
             # data.ctrl[0] = u[0]
             # data.ctrl[1] = u[1]
 
             # Convert force to wheel torque
-            tau = -F / WHEEL_RADIUS
+            # tau = -F / WHEEL_RADIUS
 
-            tau = controller.compute(theta_des - state[1], model.opt.timestep)  # Control based on pitch error only
+            # tau = controller.compute(theta_des - state[1], model.opt.timestep)  # Control based on pitch error only
+            
+            position_error = x_des[0]-state[0]
+            
+            theta_des = position_controller.compute(position_error, model.opt.timestep, measurement_rate=state[2])
+            pitch_error = theta_des - state[1]
+            tau = pitch_controller.compute(pitch_error, model.opt.timestep, measurement_rate=state[3])
 
             # Apply to both wheels (same sign — check if this needs flipping)
             data.ctrl[0] = -tau
