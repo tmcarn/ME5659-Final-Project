@@ -1,166 +1,174 @@
+from math import tau
+import math
+
 import mujoco
 import mujoco.viewer
 import time
 import numpy as np
-from data_logger import DataLogger
+
 from scipy.linalg import solve_discrete_are
 
+from data_logger import DataLogger
+
 # Encoder resolution
-TICKS_PER_REV = 1024
-WHEEL_RADIUS = 0.075   # 7.5 cm diameter wheel
+TICKS_PER_REV = 1976   # counts per WHEEL revolution (real encoder)
+WHEEL_RADIUS = 0.0375   # m (7.5 cm diameter wheel)
 
 
 class PyClopsEnv():
-    def __init__(self):
-        self.model = mujoco.MjModel.from_xml_path("./balancing_bot/scene.xml")
+    def __init__(self, xml_path="./balancing_bot/scene_dc.xml", seed=None):
+        self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(self.model)
+        # Populate sensor data for t=0 (otherwise it is all zeros until the first step)
+        mujoco.mj_forward(self.model, self.data)
 
         # Previous encoder state for velocity estimation
         self.prev_right_pos = 0.0
         self.prev_left_pos = 0.0
+        self.prev_right_vel = 0.0
+        self.prev_left_vel = 0.0
         self.prev_time = 0.0
-
-        self.prev_pitch = 0.0
-
+        
         # Complementary filter state for pitch
         self.pitch_estimate = 0.0
-        self.alpha = 0.98  # gyro trust factor (0.95-0.99 typical)
+        self.prev_pitch_time = 0.0
+        # Gyro trust. Time constant tau ~ dt*alpha/(1-alpha); alpha = tau/(tau + dt)
+        # gives tau = 0.4 s at the 5 ms control rate. Recompute if TS changes!
+        self.alpha = 0.988
+
+        # MuJoCo stores the XML sensor `noise` attribute in model.sensor_noise
+        # but does NOT apply it, so we add zero-mean Gaussian noise ourselves.
+        self.rng = np.random.default_rng(seed)
+
+    def read_sensor(self, name):
+        """Read a MuJoCo sensor and add Gaussian noise with std from XML config."""
+        sensor = self.data.sensor(name)
+        reading = sensor.data.copy()
+        std = self.model.sensor_noise[sensor.id]
+        if std > 0:
+            reading += self.rng.normal(0.0, std, size=reading.shape)
+        return reading
+
+    def read_encoder(self, name):
+        """Encoder angle rounded to the nearest tick (like a real quadrature encoder)."""
+        res = 2 * np.pi / TICKS_PER_REV
+        angle = self.data.sensor(name).data[0]
+        return np.round(angle / res) * res
 
     def get_imu(self):
-        """Read simulated IMU data from MuJoCo sensors."""
-        accel = self.data.sensor("imu_accel").data.copy()
-        gyro = self.data.sensor("imu_gyro").data.copy()
+        """Read simulated IMU data from MuJoCo sensors (with noise)."""
+        accel = self.read_sensor("imu_accel")
+        gyro = self.read_sensor("imu_gyro")
         return accel, gyro
 
     def get_encoders(self):
         """Read simulated wheel encoders (position only) and derive velocity."""
-        right_pos = self.data.sensor("right_wheel_pos").data[0]
-        left_pos = self.data.sensor("left_wheel_pos").data[0]
+        # Positions from the jointpos sensors, quantized to encoder ticks
+        right_pos = self.read_encoder("right_wheel_pos")
+        left_pos = self.read_encoder("left_wheel_pos")
         t = self.data.time
 
-        # Derive velocity via finite difference
+        # Derive velocity via backward finite difference
         dt = t - self.prev_time
         if dt > 0:
             right_vel = (right_pos - self.prev_right_pos) / dt
             left_vel = (left_pos - self.prev_left_pos) / dt
         else:
-            right_vel = 0.0
-            left_vel = 0.0
+            # First call, or called twice in one step: no new info, reuse last velocity
+            right_vel = self.prev_right_vel
+            left_vel = self.prev_left_vel
 
         # Update previous state
         self.prev_right_pos = right_pos
         self.prev_left_pos = left_pos
+        self.prev_right_vel = right_vel
+        self.prev_left_vel = left_vel
         self.prev_time = t
 
         return right_pos, left_pos, right_vel, left_vel
 
-    def estimate_pitch(self, accel, gyro, dt):
+    def estimate_pitch(self):
         """Complementary filter: fuse accelerometer and gyro for pitch."""
-        # # Accel-based pitch (only valid when not accelerating)
-        # accel_pitch = np.arctan2(-accel[0], accel[2])
+        accel, gyro = self.get_imu()
+        # Time since the last call (= the control period when called once per control tick)
+        t = self.data.time
+        dt = t - self.prev_pitch_time
+        self.prev_pitch_time = t
 
-        # # Gyro integration
-        # if dt > 0:
-        #     gyro_pitch = self.pitch_estimate + gyro[1] * dt
-        # else:
-        #     gyro_pitch = self.pitch_estimate
+        # Gravity vector-based pitch: no drift, but biased whenever the base accelerates
+        accel_pitch = np.arctan2(accel[1], accel[2])
 
-        # # Blend: trust gyro short-term, accel long-term
-        # self.pitch_estimate = self.alpha * gyro_pitch + (1 - self.alpha) * accel_pitch
-        # return self.pitch_estimate
+        # Trust the integrated gyro short-term, pull slowly toward the accel pitch long-term.
+        # Call once per control tick: each call advances the filter by dt.
+        self.pitch_estimate = (self.alpha * (self.pitch_estimate + gyro[0] * dt)
+                               + (1 - self.alpha) * accel_pitch)
 
-        """Get pitch angle directly from qpos (freejoint quaternion)."""
+        return self.pitch_estimate
+
+    def get_true_state(self):
+        """Return the true state vector [x, theta, x_dot, theta_dot] from MuJoCo."""
         # Freejoint qpos: [x, y, z, qw, qx, qy, qz]
         quat = self.data.qpos[3:7]  # [w, x, y, z]
         w, x, y, z = quat
- 
+
         # Extract pitch (rotation about x-axis) from quaternion
         pitch = np.arctan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
- 
-        # Pitch rate via finite difference
-        dt = self.model.opt.timestep
-        pitch_rate = (pitch - self.prev_pitch) / dt if dt > 0 else 0.0
-        self.prev_pitch = pitch
- 
-        return pitch, pitch_rate
+
+        # Pitch rate directly from freejoint qvel: [vx, vy, vz, wx, wy, wz]
+        pitch_rate = self.data.qvel[3]
+
+        # Absolute wheel angle and rate from encoders
+        right_pos = self.data.qpos[-2]
+        left_pos = self.data.qpos[-1]
+        right_vel = self.data.qvel[-2]
+        left_vel = self.data.qvel[-1]
+
+        psi = (right_pos - left_pos) / 2.0
+        dpsi = (right_vel - left_vel) / 2.0
+
+        phi = psi + pitch
+        dphi = dpsi + pitch_rate
+
+        return np.array([phi, pitch, dphi, pitch_rate])
 
 
     def estimate_state(self):
         """Build state vector [x, theta, x_dot, theta_dot] from sensors."""
-        accel, gyro = self.get_imu()
+        _, gyro = self.get_imu()
         right_pos, left_pos, right_vel, left_vel = self.get_encoders()
 
-        dt = self.model.opt.timestep
+        # Pitch from accelerometer gravity vector, pitch rate straight from gyro
+        # (rotation about the x-axis, matching qvel[3] in get_true_state)
+        theta = self.estimate_pitch()
+        dtheta = gyro[0]
 
-        # Forward position & velocity (average of both wheels)
-        # x = WHEEL_RADIUS * (right_pos + left_pos) / 2.0
-        # dx = WHEEL_RADIUS * (right_vel + left_vel) / 2.0
-        x = self.data.qpos[0]
-        dx = self.data.qvel[0]
+        # Encoders measure wheel angle RELATIVE to the body (psi). The model state
+        # is the ABSOLUTE wheel angle phi (x = r*phi), so phi = psi + theta.
+        # Right joint axis = +pitch axis, left joint axis is flipped (see params.json
+        # joint_sign), so average right - left.
+        psi = (right_pos - left_pos) / 2.0
+        dpsi = (right_vel - left_vel) / 2.0
 
-        # Pitch from complementary filter
-        theta, dtheta = self.estimate_pitch(accel, gyro, dt)
+        # Absolute wheel angle (MATLAB state), x = r*phi
+        phi = psi + theta
+        dphi = dpsi + dtheta
 
-        # Pitch rate directly from gyro
-        # theta_dot = gyro[1]
-
-        return np.array([x, theta, dx, dtheta])
+        return np.array([phi, theta, dphi, dtheta])
 
     def lqr_control(self, state, x_des, K):
         """Compute control input: u = -K @ (state - x_des)"""
         error = state - x_des
         u = -K @ error
         return u
-    
-class LQRController:
-    def __init__(self, env):
-        self.env = env
-        self.nu = env.model.nu # Number of Actuated DOFs (2)
-        self.nv = env.model.nv # Total DOFs (8) SE(3) + 2 wheels
 
-        self.A, self.B = self.linearize_dynamics()
-        self.K = self.compute_lqr_gain(Q=np.diag([20, 100, 10, 100]), R=np.diag([1, 1]))
-        print("LQR Gain K:\n", self.K)
+    def apply_control(self, u):
+        """Apply motor VOLTAGE u to both wheels (left joint axis is flipped).
 
-    def linearize_dynamics(self):
-        # Allocate Jacobians
-        # A is (2*nv x 2*nv), B is (2*nv x nu)
-        A_full = np.zeros((2 * self.nv, 2 * self.nv))
-        B_full = np.zeros((2 * self.nv, self.nu))
-
-        eps = 1e-6
-        flg_centered = 1
- 
-        mujoco.mjd_transitionFD(self.env.model, self.env.data, eps, flg_centered, A_full, B_full, None, None)
-
-
-        # Index mapping for our 4-state LQR
-        # In the 2*nv state vector: first nv entries = position, next nv = velocity
-        idx_x = 0          # forward position (dof 0)
-        idx_theta = 4      # pitch angle (dof 4, rotation about -axis)
-        idx_x_dot = self.nv + 0
-        idx_theta_dot = self.nv + 4
-    
-        state_idx = [idx_x, idx_theta, idx_x_dot, idx_theta_dot]
-
-            # Extract the 4x4 and 4x2 sub-matrices
-        A = A_full[np.ix_(state_idx, state_idx)]
-        B = B_full[np.ix_(state_idx, range(self.nu))]
-
-        return A, B
-    
-    def compute_lqr_gain(self, Q, R):
-        """Solve the continuous-time Algebraic Riccati Equation for LQR gain."""
-        P = solve_discrete_are(self.A, self.B, Q, R)
-        self.K = np.linalg.inv(R + self.B.T @ P @ self.B) @ (self.B.T @ P @ self.A)
-
-        return self.K
-    
-    def compute_control(self, state, x_des, K):
-        error = state - x_des
-        u = -K @ error
-        return u
-
+        The full voltage goes to each motor (the 2x for two motors is already
+        inside the model).
+        """
+        self.data.ctrl[0] = u
+        self.data.ctrl[1] = -u
 
 class PIDController:
     def __init__(self, kp, ki, kd, limit=5.0):
@@ -171,7 +179,7 @@ class PIDController:
         self.integral = 0.0
         self.prev_error = 0.0
  
-    def compute(self, error, dt, measurement_rate = None):
+    def compute(self, error, dt):
         if dt <= 0:
             return 0.0
  
@@ -180,98 +188,152 @@ class PIDController:
         # Anti-windup clamp
         self.integral = np.clip(self.integral, -self.limit / self.ki if self.ki != 0 else 0,
                                                 self.limit / self.ki if self.ki != 0 else 0)
-        if measurement_rate is not None:
-            derivative = -measurement_rate
-        else:
-            derivative = (error - self.prev_error) / dt
-        
-        # derivative = (error - self.prev_error) / dt
+        derivative = (error - self.prev_error) / dt
         self.prev_error = error
  
         output = self.kp * error + self.ki * self.integral + self.kd * derivative
         return np.clip(output, -self.limit, self.limit)
-    
- 
+
+class LinearStateFeedbackController:
+    '''
+    A simple linear state feedback controller: u = -K @ (x - x_des)
+    where K is the gain matrix, x is the current state, and x_des is the desired state.
+
+    (Could be LQR or Pole placement gains, etc.)
+    '''
+    def __init__(self, K, limit=5.0):
+        self.K = K
+        self.limit = limit
+
+    def compute_control(self, state):
+        u = -self.K @ state
+        return float(np.clip(u, -self.limit, self.limit))
+
+class ObserverBasedController(LinearStateFeedbackController):
+    """Discrete-time observer-based controller (predictor-form Luenberger observer).
+
+    Call compute_control once per control period TS; hold u in between (ZOH).
+    """
+    TS = 0.005   # s, control period the matrices below were designed for
+
+    def __init__(self, limit=5.0):
+        # From MATLAB/balbot_linearized_model_dc.m, x = [phi, theta, dphi, dtheta]
+        # ZOH discretization of the linearized model, Ts = 0.005 s
+        self.Ad = np.array([[1, -0.0002315370088, 0.004708864987, 0.0002907302776],
+                            [0, 1.000883536, 0.0001175812836, 0.004883898807],
+                            [0, -0.0837279682, 0.8868069115, 0.1129615515],
+                            [0, 0.3498725044, 0.04572192431, 0.9551616121]])
+        self.Bd = np.array([0.0009597857562, -0.0003876306052,
+                            0.3731640279, -0.1507316186])   # 1-D, input = voltage
+
+        # y = [psi (encoders), theta (comp. filter), dpsi (encoder finite difference), dtheta (gyro)]
+        self.C = np.array([[1, -1, 0, 0],
+                           [0, 1, 0, 0],
+                           [0, 0, 1, -1],
+                           [0, 0, 0, 1]])
+
+        # Controller gain, poles [-5.1 -5.2 -25.1 -25.2] mapped by z = exp(s*Ts)
+        K = np.array([-3.060517273, -44.07698474, -1.743194881, -5.084357638])
+        super().__init__(K, limit)
+        
+        #for reference trajectory
+        C = np.array([1.0, 0.0, 0.0, 0.0])
+        A = self.Ad -np.outer(self.Bd, self.K)
+        self.G = 1.0 / (C @ np.linalg.solve(np.eye(4) - A, self.Bd))
+
+        # Observer gain, poles [-125 -120 -85 -500] on [phi, theta, dphi, dtheta]
+        # (-500 on dtheta: trust the gyro almost directly)
+        self.Ld = np.array([[0.4647385715, 0.4645070345, 0.004708864987, 0.004999595265],
+                            [0, 0.4520719003, 0.0001175812836, 0.005001480091],
+                            [0, -0.0837279682, 0.2330371264, 0.3459986779],
+                            [0, 0.3498725044, 0.04572192431, 0.9187985377]])
+
+        self.x_hat = np.zeros(self.Ad.shape[0])  # Estimated state
+
+    def compute_control(self, x, reference):
+        """One control tick: u from the current estimate, then advance the observer.
+
+        x_hat[k+1] = Ad*x_hat[k] + Bd*u[k] + Ld*(y[k] - C*x_hat[k])
+        """
+        y = self.C @ x  # Raw measurements [psi, theta, dpsi, dtheta]
+        u = float(np.clip(-self.K @ self.x_hat + self.G * reference, -self.limit, self.limit))
+        self.x_hat = (self.Ad @ self.x_hat + self.Bd * u
+                      + self.Ld @ (y - self.C @ self.x_hat))
+        return u
+
+
+
 if __name__ == "__main__":
+    # State: [phi, theta, dphi, dtheta], poles [-5.1 -5.2 -25.1 -25.2], Ia = 0.002.
+    # From MATLAB/balbot_linearized_model_dc.m (Ng=30, Kt=Kb=0.01, Rm=2, b=0.001)
+    # Recompute K if armature or motor constants change!
+    K = np.array([-3.2661, -46.1537, -1.8316, -5.3276])
+    U_LIMIT = 12.6        # V, battery voltage (= actuator ctrlrange)
+
     env = PyClopsEnv()
     model = env.model
     data = env.data
-    x_des = np.array([0.0, 0.0, 0.0, 0.0])
-    K = np.array([1.4142, -2.2646, 2.5880, -1.2551])
-    U_LIMIT = 12.6
-    
-    #change this to get a step input
-    STEP_TEST = True
-    STEP_TIME = 2.0
-    STEP_SIZE = 0.5
-    
-    position_controller = PIDController(kp = 0.5, ki = 0.0, kd = 0.5, limit = 0.15)
-    pitch_controller = PIDController(kp = 20.0, ki = 5.0, kd = 2.0, limit = 1.89)
 
-    theta_des = 0.0
-    # logger = DataLogger(state_names=("x", "theta", "x_dot", "theta_dot"), output_names=("V",))
-    logger = DataLogger(state_names = ("x", "theta", "x_dot", "theta_dot"), output_names=("V"))
-    
+    # Controller runs every N_CTRL physics steps and holds u in between (ZOH)
+    TS = ObserverBasedController.TS                 # s, control period
+    N_CTRL = round(TS / model.opt.timestep)         # physics steps per control tick
+    assert abs(N_CTRL * model.opt.timestep - TS) < 1e-12, \
+        "TS must be a multiple of the MuJoCo timestep"
+
+    controller = ObserverBasedController(limit=U_LIMIT)
+    # controller = LinearStateFeedbackController(K, limit=U_LIMIT)
+    # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
+
+    theta_des = 0.0  # Desired pitch angle
+    x_des = 0.1
+
+    logger = DataLogger(state_names=("x", "theta", "x_dot", "theta_dot"),
+                        output_names=("V",))
+
     # --- Main loop ---
     try:
         with mujoco.viewer.launch_passive(model, data) as viewer:
             step = 0
-            print_interval = int(0.1 / model.opt.timestep)
-
-            # print(f"{'time':>6s}  {'x':>7s} {'theta':>7s} {'x_dot':>7s} {'th_dot':>7s}  {'F':>7s} {'tau':>7s}")
-            # print("-" * 65)
+            print_interval = 1  # in control ticks
 
             while viewer.is_running():
-                # Read sensors and compute control
-                state = env.estimate_state()
-                est_state = state.copy()
-                if STEP_TEST:
-                    if data.time >= STEP_TIME:
-                        x_des[0] = STEP_SIZE
-                        
+                # Sample sensors and update the control only on control ticks.
+                # (estimate_state advances the comp. filter and encoder finite
+                # difference, so it must be called once per tick, not every step.)
+                if step % N_CTRL == 0:
+                    state = env.get_true_state()
+                    est_state = env.estimate_state()
+
+                    # Plot the observer's x_hat (the estimate u is computed from) if there is one
+                    if isinstance(controller, ObserverBasedController):
+                        plotted_est = controller.x_hat.copy()
                     else:
-                        x_des[0]= 0.0
-            
-                position_error = x_des[0]-state[0]
-                                
-                theta_des = position_controller.compute(position_error, model.opt.timestep, measurement_rate=state[2])
-                pitch_error = theta_des - state[1]
-                tau = pitch_controller.compute(pitch_error, model.opt.timestep, measurement_rate=state[3])
-                
-                '''voltage conversion stuff, assuming both wheels experience same thing since tau is the same'''
-                joint_id = model.joint("right_wheel").id
-                wheel_dof = model.jnt_dofadr[joint_id]
-                wheel_velocity = data.qvel[wheel_dof]
-                voltage = (-tau + 0.045 * wheel_velocity) / 0.15
+                        plotted_est = est_state
 
-                voltage = np.clip(voltage, -12.6, 12.6)
+                    # u = controller.compute_control(est_state)  # Control based on full state feedback
+                    x_ref = x_des*min(data.time/5.0, 1.0)
+                    reference = x_ref / WHEEL_RADIUS
+                    u = controller.compute_control(est_state, reference)
+                    logger.log(data.time, state, u, est_state=plotted_est)
 
-                data.ctrl[0] = voltage
-                data.ctrl[1] = -voltage
+                    if abs(u) >= U_LIMIT:
+                        print(f"Voltage saturated at {u:.2f} V")
+                    env.apply_control(u)  # held until the next tick (ZOH)
 
-                logger.log(data.time, state, voltage, est_state = est_state)
-
-                # # Apply to both wheels (same sign — check if this needs flipping)
-                # data.ctrl[0] = -tau
-                # data.ctrl[1] = tau
-
-                if step % print_interval == 0:
-                    print(f"Time: {data.time:6.2f}  "
-                        f"x: {state[0]:7.3f} "
-                        f"Theta: {state[1]:7.3f} "
-                        f"x_dot: {state[2]:7.3f} "
-                        f"theta_dot: {state[3]:7.3f} ")
-                        # f"right_voltage: {right_voltage:7.3f} "
-                        # f"left_voltage: {left_voltage:7.3f} ")                        
-                        #f"U: {u[0]:7.3f} {u[1]:7.3f}")
+                    if (step // N_CTRL) % print_interval == 0:
+                        print(f"Time: {data.time:6.2f}  "
+                              f"x: {state[0]:7.3f} "
+                              f"Theta: {state[1]:7.3f} "
+                              f"x_dot: {state[2]:7.3f} "
+                              f"theta_dot: {state[3]:7.3f} "
+                              f"V: {u:7.3f}")
 
                 # Step physics ONCE
                 mujoco.mj_step(model, data)
 
                 step += 1
                 viewer.sync()
-                time.sleep(model.opt.timestep)
-        print("Number of logged data points:", len(logger))
+                time.sleep(model.opt.timestep * 1)
     finally:
         if len(logger):
-            logger.plot()
+            logger.plot()  # Save plot of logged data
