@@ -118,10 +118,6 @@ Vmax = 12.6;   % V           battery / driver limit
 
 p = [M m r l Ib Iw Ia g Ng Kt Kb Rm b];   % same order as `params` above
 
-fprintf('Stall torque per wheel: %.2f N m,  no-load speed: %.1f rad/s\n', ...
-        Ng*Kt*Vmax/Rm, Vmax/(Ng*Kb));
-fprintf('Back-EMF damping (total): %.4f N m s/rad\n', 2*Ng^2*Kt*Kb/Rm);
-
 A = balbot_dc_A(p);
 B = balbot_dc_B(p);
 
@@ -147,16 +143,37 @@ rank(obsv(A,C)) % should be 4 if observable
 % Convert to discrete-time system
 Ts = 0.005; % 200 Hz control loop
 sysd = c2d(sys, Ts, 'zoh'); % Zero-order hold discretization
-Ad = sysd.A;
-Bd = sysd.B;
+Ad = sysd.A
+Bd = sysd.B
 
-% Controller Design
+% Controller Design (Pole Placement)
 poles = [-5.1; -5.2; -25.1; -25.2]; % desired closed-loop poles (continuous-time)
-poles_z = exp(poles * Ts) 
+poles_z = exp(poles * Ts) % desired closed-loop poles (discrete-time)
 
 Kc = place(A, B, poles)     % Continuous-time state feedback gain (for comparison)
 Kd = place(Ad, Bd, poles_z) % Discrete-time state feedback gain, u[k] = -Kd*xhat[k]
 abs(eig(Ad - Bd*Kd))        % all < 1
+
+% Controller Design (LQR)
+% Weighing Q and R using Bryson's Rule
+max_displacement = 0.01 % meters
+
+max_x = 1./[(max_displacement/r) deg2rad(10) 0.5 0.5].^2;
+max_u = 1^2;
+Q = diag(max_x)
+R = 1/max_u
+
+% Compute discrete-time LQR gain and closed-loop poles
+[K_lqr, S_lqr, poles_lqr] = dlqr(Ad, Bd, Q, R)
+abs(poles_lqr)
+
+
+
+
+
+
+
+
 
 % Observer Design (discrete-time Luenberger observer, predictor form)
 %   xhat[k+1] = Ad*xhat[k] + Bd*u[k] + Ld*(y[k] - C*xhat[k])

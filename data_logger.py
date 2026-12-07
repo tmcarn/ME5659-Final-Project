@@ -70,9 +70,40 @@ class DataLogger:
         U = np.array(self._u) if self._u else np.empty((0, n_u))
         return t, X, X_est, U
 
-    def plot(self, path=None):
+    def metrics(self, x_des=None):
+        """
+        Performance metrics over the logged window.
+
+        mse[name]   : mean((x_i - x_des_i)^2) for each state (in the logged units)
+        effort      : control effort  J_u = integral of u^2 dt  (sum over outputs)
+        """
+        t, X, _, U = self.as_arrays()
+        if x_des is None:
+            x_des = np.zeros(X.shape[1])
+        err = X - np.asarray(x_des, dtype=float)
+        mse = {name: float(np.mean(err[:, i] ** 2)) for i, name in enumerate(self.state_names)}
+
+        # u is held constant between samples (ZOH): rectangle rule
+        dt = np.diff(t, append=t[-1] + (t[-1] - t[-2] if len(t) > 1 else 0.0))
+        effort = float(np.sum((U ** 2).sum(axis=1) * dt))
+
+        return {"mse": mse, "effort": effort, "duration": float(t[-1] - t[0])}
+
+    def print_metrics(self, metrics):
+        print(f"--- Metrics over {metrics['duration']:.2f} s ---")
+        for name, v in metrics["mse"].items():
+            print(f"  MSE {name:16s} {v:.3e}")
+        print(f"  Effort  int(u^2)dt   {metrics['effort']:.3f}")
+
+    def plot(self, path=None, t_max=None, ylims=None, metrics=None):
         """
         Save a plot of each state and output vs. time to a PNG. Returns the path.
+
+        t_max: fix the time axis to [0, t_max] (same window for every run).
+        ylims: optional {name: (lo, hi)} to fix each subplot's y-axis, so plots
+               from different runs share the same scale.
+        metrics: optional dict from metrics(); MSE is shown on each state's
+                 subplot and the effort on the output subplot.
 
         Uses matplotlib's Figure directly (no pyplot / GUI backend), so it is
         safe to call from mjpython's worker thread.
@@ -100,7 +131,18 @@ class DataLogger:
             if i < n_x and not np.all(np.isnan(X_est[:, i])):
                 ax.legend(loc="upper right", fontsize=8)
             ax.set_ylabel(name)
+            if metrics is not None:
+                if i < n_x:
+                    label = f"MSE = {metrics['mse'][name]:.2e}"
+                else:
+                    label = f"$\\int u^2 dt$ = {metrics['effort']:.3f}"
+                ax.text(0.01, 0.95, label, transform=ax.transAxes, fontsize=8,
+                        va="top", bbox=dict(boxstyle="round", fc="white", alpha=0.8))
+            if ylims and name in ylims:
+                ax.set_ylim(*ylims[name])
             ax.grid(True, alpha=0.3)
+        if t_max is not None:
+            axes[-1].set_xlim(0, t_max)
         axes[-1].set_xlabel("time [s]")
         fig.tight_layout()
         fig.savefig(path, dpi=120)

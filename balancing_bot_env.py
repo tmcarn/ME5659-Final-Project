@@ -259,10 +259,9 @@ class ObserverBasedController(LinearStateFeedbackController):
 
 
 if __name__ == "__main__":
-    # State: [phi, theta, dphi, dtheta], poles [-5.1 -5.2 -25.1 -25.2], Ia = 0.002.
-    # From MATLAB/balbot_linearized_model_dc.m (Ng=30, Kt=Kb=0.01, Rm=2, b=0.001)
-    # Recompute K if armature or motor constants change!
-    K = np.array([-3.2661, -46.1537, -1.8316, -5.3276])
+    
+    #K = np.array([-3.060517273, -44.07698474, -1.743194881, -5.084357638])
+    K = np.array([-2.5406,  -73.4797,   -2.3501,   -9.0002])
     U_LIMIT = 12.6        # V, battery voltage (= actuator ctrlrange)
 
     env = PyClopsEnv()
@@ -275,14 +274,26 @@ if __name__ == "__main__":
     assert abs(N_CTRL * model.opt.timestep - TS) < 1e-12, \
         "TS must be a multiple of the MuJoCo timestep"
 
-    controller = ObserverBasedController(limit=U_LIMIT)
-    # controller = LinearStateFeedbackController(K, limit=U_LIMIT)
+    #controller = ObserverBasedController(limit=U_LIMIT)
+    controller = LinearStateFeedbackController(K, limit=U_LIMIT)
     # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
 
     theta_des = 0.0  # Desired pitch angle
 
-    logger = DataLogger(state_names=("x", "theta", "x_dot", "theta_dot"),
-                        output_names=("V",))
+    # Plots: same time window and y-scales for every run, so runs are comparable.
+    # The controller state uses wheel angle phi; for plotting it is converted to
+    # linear displacement x = r*phi [m] and velocity x_dot = r*dphi [m/s].
+    T_PLOT = 5.0  # s, only the first T_PLOT seconds are logged and plotted
+    TO_LINEAR = np.array([WHEEL_RADIUS, 1.0, WHEEL_RADIUS, 1.0])  # [phi, theta, dphi, dtheta] -> [x, theta, x_dot, dtheta]
+    PLOT_YLIMS = {"x [m]": (-0.02, 0.02),
+                  "theta [rad]": (-0.04, 0.04),
+                  "x_dot [m/s]": (-0.12, 0.12),
+                  "dtheta [rad/s]": (-0.6, 0.6),
+                  "V [V]": (-3.0, 3.0)}
+    X_DES = np.zeros(4)  # desired [x, theta, x_dot, dtheta] for the MSE metric (plotted units)
+
+    logger = DataLogger(state_names=("x [m]", "theta [rad]", "x_dot [m/s]", "dtheta [rad/s]"),
+                        output_names=("V [V]",))
 
     # --- Main loop ---
     try:
@@ -306,7 +317,9 @@ if __name__ == "__main__":
 
                     u = controller.compute_control(est_state)  # Control based on full state feedback
 
-                    logger.log(data.time, state, u, est_state=plotted_est)
+                    if data.time <= T_PLOT:
+                        logger.log(data.time, TO_LINEAR * state, u,
+                                   est_state=TO_LINEAR * plotted_est)
 
                     if abs(u) >= U_LIMIT:
                         print(f"Voltage saturated at {u:.2f} V")
@@ -314,9 +327,9 @@ if __name__ == "__main__":
 
                     if (step // N_CTRL) % print_interval == 0:
                         print(f"Time: {data.time:6.2f}  "
-                              f"x: {state[0]:7.3f} "
+                              f"x: {WHEEL_RADIUS * state[0]:7.4f} "
                               f"Theta: {state[1]:7.3f} "
-                              f"x_dot: {state[2]:7.3f} "
+                              f"x_dot: {WHEEL_RADIUS * state[2]:7.4f} "
                               f"theta_dot: {state[3]:7.3f} "
                               f"V: {u:7.3f}")
 
@@ -328,4 +341,6 @@ if __name__ == "__main__":
                 time.sleep(model.opt.timestep * 1)
     finally:
         if len(logger):
-            logger.plot()  # Save plot of logged data
+            metrics = logger.metrics(x_des=X_DES)
+            logger.print_metrics(metrics)
+            logger.plot(t_max=T_PLOT, ylims=PLOT_YLIMS, metrics=metrics)  # Save plot of logged data
