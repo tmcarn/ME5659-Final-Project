@@ -55,20 +55,6 @@ class PyClopsEnv():
         return right_pos, left_pos, right_vel, left_vel
 
     def estimate_pitch(self, accel, gyro, dt):
-        """Complementary filter: fuse accelerometer and gyro for pitch."""
-        # # Accel-based pitch (only valid when not accelerating)
-        # accel_pitch = np.arctan2(-accel[0], accel[2])
-
-        # # Gyro integration
-        # if dt > 0:
-        #     gyro_pitch = self.pitch_estimate + gyro[1] * dt
-        # else:
-        #     gyro_pitch = self.pitch_estimate
-
-        # # Blend: trust gyro short-term, accel long-term
-        # self.pitch_estimate = self.alpha * gyro_pitch + (1 - self.alpha) * accel_pitch
-        # return self.pitch_estimate
-
         """Get pitch angle directly from qpos (freejoint quaternion)."""
         # Freejoint qpos: [x, y, z, qw, qx, qy, qz]
         quat = self.data.qpos[3:7]  # [w, x, y, z]
@@ -79,11 +65,11 @@ class PyClopsEnv():
  
         # Pitch rate via finite difference
         dt = self.model.opt.timestep
-        pitch_rate = (pitch - self.prev_pitch) / dt if dt > 0 else 0.0
+        # pitch_rate = (pitch - self.prev_pitch) / dt if dt > 0 else 0.0
+        pitch_rate = self.data.qvel[3]
         self.prev_pitch = pitch
  
         return pitch, pitch_rate
-
 
     def estimate_state(self):
         """Build state vector [x, theta, x_dot, theta_dot] from sensors."""
@@ -95,14 +81,11 @@ class PyClopsEnv():
         # Forward position & velocity (average of both wheels)
         # x = WHEEL_RADIUS * (right_pos + left_pos) / 2.0
         # dx = WHEEL_RADIUS * (right_vel + left_vel) / 2.0
-        x = self.data.qpos[0]
-        dx = self.data.qvel[0]
 
-        # Pitch from complementary filter
+        x = self.data.qpos[1]
+        dx = self.data.qvel[1]
+
         theta, dtheta = self.estimate_pitch(accel, gyro, dt)
-
-        # Pitch rate directly from gyro
-        # theta_dot = gyro[1]
 
         return np.array([x, theta, dx, dtheta])
 
@@ -161,7 +144,6 @@ class LQRController:
         u = -K @ error
         return u
 
-
 class PIDController:
     def __init__(self, kp, ki, kd, limit=5.0):
         self.kp = kp
@@ -170,27 +152,27 @@ class PIDController:
         self.limit = limit
         self.integral = 0.0
         self.prev_error = 0.0
- 
-    def compute(self, error, dt, measurement_rate = None):
+
+    def compute(self, error, dt, measurement_rate=None):
         if dt <= 0:
             return 0.0
- 
-        self.integral += error * dt
 
-        # Anti-windup clamp
-        self.integral = np.clip(self.integral, -self.limit / self.ki if self.ki != 0 else 0,
-                                                self.limit / self.ki if self.ki != 0 else 0)
         if measurement_rate is not None:
             derivative = -measurement_rate
         else:
-            derivative = (error - self.prev_error) / dt
-        
-        # derivative = (error - self.prev_error) / dt
+            derivative = (error - self.prev_error) /dt
+
         self.prev_error = error
- 
-        output = self.kp * error + self.ki * self.integral + self.kd * derivative
+
+        output = (self.kp * error + self.ki * self.integral + self.kd * derivative)
+
+        if self.ki != 0:
+            proposed_integral = self.integral + error * dt
+            proposed_output = (self.kp * error + self.ki * proposed_integral+ self.kd * derivative)
+            if abs(proposed_output) < self.limit:
+                self.integral = proposed_integral
+
         return np.clip(output, -self.limit, self.limit)
-    
  
 if __name__ == "__main__":
     env = PyClopsEnv()
@@ -201,25 +183,24 @@ if __name__ == "__main__":
     U_LIMIT = 12.6
     
     #change this to get a step input
-    STEP_TEST = True
+    STEP_TEST = False
     STEP_TIME = 2.0
     STEP_SIZE = 0.5
     
-    position_controller = PIDController(kp = 0.5, ki = 0.0, kd = 0.5, limit = 0.15)
+    position_controller = PIDController(kp = 0.5, ki = 0.05, kd = 0.5, limit = 0.15)
     pitch_controller = PIDController(kp = 20.0, ki = 5.0, kd = 2.0, limit = 1.89)
 
     theta_des = 0.0
-    # logger = DataLogger(state_names=("x", "theta", "x_dot", "theta_dot"), output_names=("V",))
-    logger = DataLogger(state_names = ("x", "theta", "x_dot", "theta_dot"), output_names=("V"))
-    
-    # --- Main loop ---
+    logger = DataLogger(state_names=("x [m]", "theta [rad]", "x_dot [m/s]", "dtheta [rad/s]"), output_names=("V [V]",))    
     try:
         with mujoco.viewer.launch_passive(model, data) as viewer:
             step = 0
             print_interval = int(0.1 / model.opt.timestep)
-
-            # print(f"{'time':>6s}  {'x':>7s} {'theta':>7s} {'x_dot':>7s} {'th_dot':>7s}  {'F':>7s} {'tau':>7s}")
-            # print("-" * 65)
+            
+            viewer.cam.azimuth = 0
+            viewer.cam.elevation = -10
+            viewer.cam.distance = 2.0
+            viewer.cam.lookat[:] = [0, 0, 0.3]
 
             while viewer.is_running():
                 # Read sensors and compute control
@@ -234,7 +215,7 @@ if __name__ == "__main__":
             
                 position_error = x_des[0]-state[0]
                                 
-                theta_des = position_controller.compute(position_error, model.opt.timestep, measurement_rate=state[2])
+                theta_des = -position_controller.compute(position_error, model.opt.timestep, measurement_rate=state[2])
                 pitch_error = theta_des - state[1]
                 tau = pitch_controller.compute(pitch_error, model.opt.timestep, measurement_rate=state[3])
                 
@@ -251,16 +232,12 @@ if __name__ == "__main__":
 
                 logger.log(data.time, state, voltage, est_state = est_state)
 
-                # # Apply to both wheels (same sign — check if this needs flipping)
-                # data.ctrl[0] = -tau
-                # data.ctrl[1] = tau
-
                 if step % print_interval == 0:
                     print(f"Time: {data.time:6.2f}  "
-                        f"x: {state[0]:7.3f} "
-                        f"Theta: {state[1]:7.3f} "
-                        f"x_dot: {state[2]:7.3f} "
-                        f"theta_dot: {state[3]:7.3f} ")
+                        f"x [m]: {state[0]:7.3f} "
+                        f"theta [rad]: {state[1]:7.3f} "
+                        f"x_dot [m/s]: {state[2]:7.3f} "
+                        f"theta_dot [rad/s]: {state[3]:7.3f} ")
                         # f"right_voltage: {right_voltage:7.3f} "
                         # f"left_voltage: {left_voltage:7.3f} ")                        
                         #f"U: {u[0]:7.3f} {u[1]:7.3f}")
