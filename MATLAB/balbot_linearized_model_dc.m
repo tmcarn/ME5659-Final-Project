@@ -193,6 +193,31 @@ L = place(A.', C.', obs_poles).'
 eig(A - L*C)                          % should match obs_poles
 
 
+% Disturbance Observer (discrete-time, predictor form)
+% Unmodeled friction / driver dead zone / motor constant errors act at the
+% motor, like the input, so model them as an input-equivalent voltage d
+% (matched disturbance) that is constant between samples, d[k+1] = d[k]:
+%   x[k+1] = Ad*x[k] + Bd*(u[k] + d[k])
+% Augmented state xo = [phi; theta; dphi; dtheta; d]:
+%   xo[k+1] = Ao*xo[k] + Bo*u[k],   y = Co*xo
+%   xohat[k+1] = Ao*xohat[k] + Bo*u[k] + Ldo*(y[k] - Co*xohat[k])
+% Control cancels the estimated disturbance: u = -Kd*xhat - dhat (+ G r)
+Ao = [Ad, Bd;
+      zeros(1,4), 1];
+Bo = [Bd; 0];
+Co = [C, zeros(4,1)];
+
+rank(obsv(Ao, Co))   % should be 5 (d observable)
+
+% Same poles as the observer above, plus the disturbance pole.
+% Faster d pole = follows friction reversals better, but passes more noise into u.
+dist_pole = -50;
+obs_poles_o = [obs_poles dist_pole];
+obs_poles_o_z = exp(obs_poles_o * Ts);
+Ldo = place(Ao.', Co.', obs_poles_o_z).'  % 5x4 observer gain
+abs(eig(Ao - Ldo*Co))                     % should match exp(obs_poles_o*Ts)
+
+
 % ----------------------------------------------------------------------
 % Note on inductance: the electrical time constant L/R of a small DC motor
 % is typically ~1 ms, much faster than the 5-25 rad/s closed-loop poles, so

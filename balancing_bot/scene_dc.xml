@@ -20,5 +20,10 @@
     <worldbody>
         <light pos="0 0 3.5" dir="0 0 -1" directional="true" />
         <geom name="floor" size="0 0 0.05" pos="0 0 0" type="plane" material="groundplane" />
+
+        <!-- Fixed side view in the sagittal (y-z) plane: looks along -x (the axle) from
+             the left-wheel side, centered on the robot's start position. Forward (-y) is
+             to the left of the image. -->
+        <camera name="side" pos="1 0 0.08" xyaxes="0 1 0 0 0 1" fovy="45" />
     </worldbody>
 </mujoco>

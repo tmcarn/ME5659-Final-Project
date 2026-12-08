@@ -259,6 +259,60 @@ class ObserverBasedController(LinearStateFeedbackController):
         return u
 
 
+class DisturbanceObserverController(ObserverBasedController):
+    """Observer-based controller with an input-disturbance state.
+
+    Unmodeled friction, driver dead zone and motor-constant errors act at the
+    motor, so they are lumped into a voltage-equivalent disturbance d with
+    d[k+1] = d[k]:   x[k+1] = Ad x[k] + Bd (u[k] + d[k]).
+    The augmented observer estimates xo = [phi, theta, dphi, dtheta, d], and the
+    controller cancels the estimate:  u = -K x_hat - d_hat + G r.
+    """
+
+    def __init__(self, limit=5.0, K=None, cancel=True):
+        """cancel: subtract d_hat from u (False = estimate d only)."""
+        super().__init__(limit=limit, K=K)
+        self.cancel = cancel
+
+        # Augmented model, from MATLAB/balbot_linearized_model_dc.m (Disturbance Observer)
+        self.Ao = np.zeros((5, 5))
+        self.Ao[:4, :4] = self.Ad
+        self.Ao[:4, 4] = self.Bd
+        self.Ao[4, 4] = 1.0
+        self.Bo = np.append(self.Bd, 0.0)
+        self.Co = np.hstack([self.C, np.zeros((4, 1))])
+
+        # Observer gain, poles [-125 -120 -85 -500] on the states and -50 on d.
+        # Slower d poles (< ~-35) make place() feed encoder-velocity noise into
+        # theta_hat and the robot falls; -50 was best in a MuJoCo sweep.
+        self.Ldo = np.array([[0.4512129854, 0.4505354578, 0.01015418667, 0.008245395852],
+                             [-0.0005477189199, 0.2216299844, -0.004540198351, 0.002225110803],
+                             [0.01617167128, -0.07512333544, 1.038715124, 0.8741092129],
+                             [-0.006532200333, 0.3463968472, -0.2318455377, 0.3001720786],
+                             [0.02004605185, 0.01089663006, 0.7322027621, 0.4364451349]])
+
+        self.xo_hat = np.zeros(5)   # [phi, theta, dphi, dtheta, d]
+        self.x_hat = self.xo_hat[:4]
+        self.d_hat = 0.0
+
+    def compute_control(self, x, r=0.0):
+        """One control tick: u from the current estimate, then advance the observer.
+
+        u = -K x_hat - d_hat + G r
+        xo_hat[k+1] = Ao*xo_hat[k] + Bo*u[k] + Ldo*(y[k] - Co*xo_hat[k])
+        """
+        y = self.C @ x  # Raw measurements [psi, theta, dpsi, dtheta]
+        u = -self.K @ self.x_hat + self.G * r
+        if self.cancel:
+            u -= self.d_hat
+        u = float(np.clip(u, -self.limit, self.limit))
+        self.xo_hat = (self.Ao @ self.xo_hat + self.Bo * u
+                       + self.Ldo @ (y - self.Co @ self.xo_hat))
+        self.x_hat = self.xo_hat[:4]
+        self.d_hat = float(self.xo_hat[4])
+        return u
+
+
 
 if __name__ == "__main__":
     import argparse
@@ -266,10 +320,13 @@ if __name__ == "__main__":
     from datetime import datetime
 
     parser = argparse.ArgumentParser(description="Pyclops balancing simulation")
-    parser.add_argument("--controller", choices=["observer", "direct"], default="observer",
-                        help="observer: discrete Luenberger observer + Kd (gains in "
-                             "ObserverBasedController); direct: u = -K x on the state "
-                             "(K below)")
+    parser.add_argument("--controller",
+                        choices=["observer", "direct", "disturbance", "disturbance-est"],
+                        default="observer",
+                        help="observer: discrete Luenberger observer; direct: u = -K x on "
+                             "the sensor state; disturbance: observer with a disturbance "
+                             "state, u = -K x_hat - d_hat; disturbance-est: same observer "
+                             "but d_hat is only estimated, not cancelled")
     parser.add_argument("--true-state", action="store_true",
                         help="feed the TRUE MuJoCo state instead of the sensor "
                              "estimate (no noise, quantization or comp. filter)")
@@ -283,6 +340,8 @@ if __name__ == "__main__":
                              "starting at --step-time (default 0: pure step)")
     parser.add_argument("--t-plot", type=float, default=5.0, metavar="T_S",
                         help="length of the logged/plotted window [s] (default 5.0)")
+    parser.add_argument("--auto-close", action="store_true",
+                        help="close the viewer after --t-plot seconds (for scripted runs)")
     args = parser.parse_args()
 
     K = np.array([-3.0605, -44.0770, -1.7432, -5.0844])  # state feedback gain for u = -K x
@@ -298,18 +357,23 @@ if __name__ == "__main__":
     assert abs(N_CTRL * model.opt.timestep - TS) < 1e-12, \
         "TS must be a multiple of the MuJoCo timestep"
 
-    # Reference feedforward gain G for u = -K x + G r, so that x -> r at steady state.
-    # Tracked output: forward position x = r_wheel*phi  ->  Cr = [r_wheel, 0, 0, 0].
-    # Discrete closed loop x[k+1] = (Ad - Bd K) x[k] + Bd G r; at steady state
-    #   x_ss = (I - Ad + Bd K)^-1 Bd G r,  and Cr x_ss = r  gives
-    #   G = 1 / (Cr (I - Ad + Bd K)^-1 Bd)      (= k_phi / r_wheel for this robot)
+    # Reference feedforward gain G for u = -K x + G r, so that x = r_wheel*phi -> r.
+    # At rest (upright, not moving) the only nonzero term of -K x is -k_phi*phi, and
+    # the robot can sit at any phi (Ad*e1 = e1), so steady state needs k_phi*phi = G*r:
+    #   G = k_phi / r_wheel
+    G = K[0] / WHEEL_RADIUS
+    # Check against the general formula G = 1 / (Cr (I - Ad + Bd K)^-1 Bd)
     _plant = ObserverBasedController(K=K)  # only for its Ad, Bd
     Cr = np.array([WHEEL_RADIUS, 0.0, 0.0, 0.0])
-    G = 1.0 / (Cr @ np.linalg.solve(np.eye(4) - _plant.Ad + np.outer(_plant.Bd, K), _plant.Bd))
-    print(f"Reference gain G = {G:.4f} V/m  (k_phi/r = {K[0] / WHEEL_RADIUS:.4f})")
+    assert np.isclose(G, 1.0 / (Cr @ np.linalg.solve(np.eye(4) - _plant.Ad + np.outer(_plant.Bd, K), _plant.Bd))), \
+        "G = k_phi/r_wheel no longer matches the general formula (model changed?)"
+    print(f"Reference gain G = {G:.4f} V/m")
 
     if args.controller == "observer":
         controller = ObserverBasedController(limit=U_LIMIT, K=K)  # same K as direct
+    elif args.controller.startswith("disturbance"):
+        controller = DisturbanceObserverController(limit=U_LIMIT, K=K,
+                                                   cancel=(args.controller == "disturbance"))
     else:
         controller = LinearStateFeedbackController(K, limit=U_LIMIT)
     controller.G = G
@@ -333,7 +397,7 @@ if __name__ == "__main__":
         # Fixed scales for step runs, sized for the step
         s = args.step
         PLOT_YLIMS["x [m]"] = (min(0, s) - 0.2 * abs(s), max(0, s) + 0.2 * abs(s))
-        PLOT_YLIMS["x_dot [m/s]"] = (-abs(s), abs(s))
+        PLOT_YLIMS["x_dot [m/s]"] = (-1.0, 1.0)
         PLOT_YLIMS["theta [rad]"] = (-0.3, 0.3)
         PLOT_YLIMS["dtheta [rad/s]"] = (-2.0, 2.0)
         PLOT_YLIMS["V [V]"] = (-U_LIMIT, U_LIMIT)
@@ -363,6 +427,8 @@ if __name__ == "__main__":
             print_interval = 1  # in control ticks
 
             while viewer.is_running():
+                if args.auto_close and data.time > T_PLOT:
+                    break
                 # Sample sensors and update the control only on control ticks.
                 # (estimate_state advances the comp. filter and encoder finite
                 # difference, so it must be called once per tick, not every step.)
