@@ -25,7 +25,7 @@ class DataLogger:
         self.output_names = list(output_names)
         self.log_dir = log_dir
         self.clear()
-
+        
     def clear(self):
         self._t = []
         self._x = []
@@ -78,6 +78,17 @@ class DataLogger:
         safe to call from mjpython's worker thread.
         """
         from matplotlib.figure import Figure
+        
+        PLOT_DURATION = 10.0  # Plot only the first 10 seconds
+
+        PLOT_YLIMS = {
+            "x [m]": (-0.02, 0.02),
+            "theta [rad]": (-0.04, 0.04),
+            "x_dot [m/s]": (-0.12, 0.12),
+            "dtheta [rad/s]": (-0.6, 0.6),
+            "V [V]": (-3.0, 3.0)
+        }
+
 
         if path is None:
             os.makedirs(self.log_dir, exist_ok=True)
@@ -85,6 +96,13 @@ class DataLogger:
             path = os.path.join(self.log_dir, f"run_{stamp}.png")
 
         t, X, X_est, U = self.as_arrays()
+        
+        mask = t <= PLOT_DURATION
+        t = t[mask]
+        X = X[mask]
+        X_est = X_est[mask]
+        U = U[mask]
+
         names = self.state_names + self.output_names
         cols = np.hstack([X, U])
         n_x = len(self.state_names)
@@ -101,7 +119,12 @@ class DataLogger:
                 ax.legend(loc="upper right", fontsize=8)
             ax.set_ylabel(name)
             ax.grid(True, alpha=0.3)
+            
+             # Apply specified y-axis limits
+            # if name in PLOT_YLIMS:
+            #     ax.set_ylim(PLOT_YLIMS[name])
         axes[-1].set_xlabel("time [s]")
+        axes[-1].set_xlim(0, PLOT_DURATION)
         fig.tight_layout()
         fig.savefig(path, dpi=120)
 
