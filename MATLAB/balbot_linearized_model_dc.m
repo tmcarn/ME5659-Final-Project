@@ -156,7 +156,7 @@ abs(eig(Ad - Bd*Kd))        % all < 1
 
 % Controller Design (LQR)
 % Weighing Q and R using Bryson's Rule
-max_displacement = 0.01 % meters
+max_displacement = 1 % meters
 
 max_x = 1./[(max_displacement/r) deg2rad(10) 0.5 0.5].^2;
 max_u = 1^2;
@@ -166,6 +166,8 @@ R = 1/max_u
 % Compute discrete-time LQR gain and closed-loop poles
 [K_lqr, S_lqr, poles_lqr] = dlqr(Ad, Bd, Q, R)
 abs(poles_lqr)
+
+% Estimator Design (LQE/Kalman Filter)
 
 
 

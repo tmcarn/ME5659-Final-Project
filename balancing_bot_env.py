@@ -201,12 +201,14 @@ class LinearStateFeedbackController:
 
     (Could be LQR or Pole placement gains, etc.)
     '''
-    def __init__(self, K, limit=5.0):
+    def __init__(self, K, limit=5.0, G=0.0):
         self.K = K
         self.limit = limit
+        self.G = G  # reference feedforward gain, u = -K x + G r
 
-    def compute_control(self, state):
-        u = -self.K @ state
+    def compute_control(self, state, r=0.0):
+        """u = -K x + G r, with r the reference forward position [m]."""
+        u = -self.K @ state + self.G * r
         return float(np.clip(u, -self.limit, self.limit))
 
 class ObserverBasedController(LinearStateFeedbackController):
@@ -216,7 +218,8 @@ class ObserverBasedController(LinearStateFeedbackController):
     """
     TS = 0.005   # s, control period the matrices below were designed for
 
-    def __init__(self, limit=5.0):
+    def __init__(self, limit=5.0, K=None):
+        """K: state-feedback gain; defaults to the pole-placement Kd below."""
         # From MATLAB/balbot_linearized_model_dc.m, x = [phi, theta, dphi, dtheta]
         # ZOH discretization of the linearized model, Ts = 0.005 s
         self.Ad = np.array([[1, -0.0002315370088, 0.004708864987, 0.0002907302776],
@@ -232,9 +235,7 @@ class ObserverBasedController(LinearStateFeedbackController):
                            [0, 0, 1, -1],
                            [0, 0, 0, 1]])
 
-        # Controller gain, poles [-5.1 -5.2 -25.1 -25.2] mapped by z = exp(s*Ts)
-        K = np.array([-3.060517273, -44.07698474, -1.743194881, -5.084357638])
-        super().__init__(K, limit)
+        super().__init__(np.asarray(K, dtype=float), limit)
 
         # Observer gain, poles [-125 -120 -85 -500] on [phi, theta, dphi, dtheta]
         # (-500 on dtheta: trust the gyro almost directly)
@@ -245,13 +246,14 @@ class ObserverBasedController(LinearStateFeedbackController):
 
         self.x_hat = np.zeros(self.Ad.shape[0])  # Estimated state
 
-    def compute_control(self, x):
+    def compute_control(self, x, r=0.0):
         """One control tick: u from the current estimate, then advance the observer.
 
+        u = -K x_hat + G r
         x_hat[k+1] = Ad*x_hat[k] + Bd*u[k] + Ld*(y[k] - C*x_hat[k])
         """
         y = self.C @ x  # Raw measurements [psi, theta, dpsi, dtheta]
-        u = float(np.clip(-self.K @ self.x_hat, -self.limit, self.limit))
+        u = float(np.clip(-self.K @ self.x_hat + self.G * r, -self.limit, self.limit))
         self.x_hat = (self.Ad @ self.x_hat + self.Bd * u
                       + self.Ld @ (y - self.C @ self.x_hat))
         return u
@@ -259,9 +261,31 @@ class ObserverBasedController(LinearStateFeedbackController):
 
 
 if __name__ == "__main__":
-    
-    #K = np.array([-3.060517273, -44.07698474, -1.743194881, -5.084357638])
-    K = np.array([-2.5406,  -73.4797,   -2.3501,   -9.0002])
+    import argparse
+    import os
+    from datetime import datetime
+
+    parser = argparse.ArgumentParser(description="Pyclops balancing simulation")
+    parser.add_argument("--controller", choices=["observer", "direct"], default="observer",
+                        help="observer: discrete Luenberger observer + Kd (gains in "
+                             "ObserverBasedController); direct: u = -K x on the state "
+                             "(K below)")
+    parser.add_argument("--true-state", action="store_true",
+                        help="feed the TRUE MuJoCo state instead of the sensor "
+                             "estimate (no noise, quantization or comp. filter)")
+    parser.add_argument("--step", type=float, default=0.0, metavar="X_M",
+                        help="reference step in forward position [m], e.g. --step 1.0 "
+                             "(default 0: just balance)")
+    parser.add_argument("--step-time", type=float, default=1.0, metavar="T_S",
+                        help="time at which the reference step is applied [s] (default 1.0)")
+    parser.add_argument("--ramp-time", type=float, default=0.0, metavar="T_S",
+                        help="ramp the reference from 0 to --step over this many seconds, "
+                             "starting at --step-time (default 0: pure step)")
+    parser.add_argument("--t-plot", type=float, default=5.0, metavar="T_S",
+                        help="length of the logged/plotted window [s] (default 5.0)")
+    args = parser.parse_args()
+
+    K = np.array([-3.0605, -44.0770, -1.7432, -5.0844])  # state feedback gain for u = -K x
     U_LIMIT = 12.6        # V, battery voltage (= actuator ctrlrange)
 
     env = PyClopsEnv()
@@ -274,23 +298,60 @@ if __name__ == "__main__":
     assert abs(N_CTRL * model.opt.timestep - TS) < 1e-12, \
         "TS must be a multiple of the MuJoCo timestep"
 
-    #controller = ObserverBasedController(limit=U_LIMIT)
-    controller = LinearStateFeedbackController(K, limit=U_LIMIT)
+    # Reference feedforward gain G for u = -K x + G r, so that x -> r at steady state.
+    # Tracked output: forward position x = r_wheel*phi  ->  Cr = [r_wheel, 0, 0, 0].
+    # Discrete closed loop x[k+1] = (Ad - Bd K) x[k] + Bd G r; at steady state
+    #   x_ss = (I - Ad + Bd K)^-1 Bd G r,  and Cr x_ss = r  gives
+    #   G = 1 / (Cr (I - Ad + Bd K)^-1 Bd)      (= k_phi / r_wheel for this robot)
+    _plant = ObserverBasedController(K=K)  # only for its Ad, Bd
+    Cr = np.array([WHEEL_RADIUS, 0.0, 0.0, 0.0])
+    G = 1.0 / (Cr @ np.linalg.solve(np.eye(4) - _plant.Ad + np.outer(_plant.Bd, K), _plant.Bd))
+    print(f"Reference gain G = {G:.4f} V/m  (k_phi/r = {K[0] / WHEEL_RADIUS:.4f})")
+
+    if args.controller == "observer":
+        controller = ObserverBasedController(limit=U_LIMIT, K=K)  # same K as direct
+    else:
+        controller = LinearStateFeedbackController(K, limit=U_LIMIT)
+    controller.G = G
     # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
+    run_tag = args.controller + ("_true" if args.true_state else "")
+    print(f"Controller: {args.controller}, state: {'true' if args.true_state else 'sensors'}")
 
     theta_des = 0.0  # Desired pitch angle
 
     # Plots: same time window and y-scales for every run, so runs are comparable.
     # The controller state uses wheel angle phi; for plotting it is converted to
     # linear displacement x = r*phi [m] and velocity x_dot = r*dphi [m/s].
-    T_PLOT = 5.0  # s, only the first T_PLOT seconds are logged and plotted
+    T_PLOT = args.t_plot  # s, only the first T_PLOT seconds are logged and plotted
     TO_LINEAR = np.array([WHEEL_RADIUS, 1.0, WHEEL_RADIUS, 1.0])  # [phi, theta, dphi, dtheta] -> [x, theta, x_dot, dtheta]
     PLOT_YLIMS = {"x [m]": (-0.02, 0.02),
                   "theta [rad]": (-0.04, 0.04),
                   "x_dot [m/s]": (-0.12, 0.12),
                   "dtheta [rad/s]": (-0.6, 0.6),
                   "V [V]": (-3.0, 3.0)}
-    X_DES = np.zeros(4)  # desired [x, theta, x_dot, dtheta] for the MSE metric (plotted units)
+    if args.step != 0.0:
+        # Fixed scales for step runs, sized for the step
+        s = args.step
+        PLOT_YLIMS["x [m]"] = (min(0, s) - 0.2 * abs(s), max(0, s) + 0.2 * abs(s))
+        PLOT_YLIMS["x_dot [m/s]"] = (-abs(s), abs(s))
+        PLOT_YLIMS["theta [rad]"] = (-0.3, 0.3)
+        PLOT_YLIMS["dtheta [rad/s]"] = (-2.0, 2.0)
+        PLOT_YLIMS["V [V]"] = (-U_LIMIT, U_LIMIT)
+        run_tag += f"_step{s:g}m"
+        if args.ramp_time > 0.0:
+            run_tag += f"_ramp{args.ramp_time:g}s"
+
+    def reference(t):
+        """
+        Reference forward position r(t) [m]. Starting at args.step_time it ramps
+        linearly from 0 to args.step over args.ramp_time seconds (constant speed
+        args.step / args.ramp_time), then holds. ramp_time = 0 gives a pure step.
+        """
+        if t < args.step_time:
+            return 0.0
+        if args.ramp_time <= 0.0:
+            return args.step
+        return args.step * min(1.0, (t - args.step_time) / args.ramp_time)
 
     logger = DataLogger(state_names=("x [m]", "theta [rad]", "x_dot [m/s]", "dtheta [rad/s]"),
                         output_names=("V [V]",))
@@ -315,11 +376,16 @@ if __name__ == "__main__":
                     else:
                         plotted_est = est_state
 
-                    u = controller.compute_control(est_state)  # Control based on full state feedback
+                    # Control from the sensor estimate, or the true state with --true-state
+                    feedback = state if args.true_state else est_state
+                    r = reference(data.time)
+                    u = controller.compute_control(feedback, r=r)
 
                     if data.time <= T_PLOT:
+                        # Desired state (plotted units): x = r, everything else 0
                         logger.log(data.time, TO_LINEAR * state, u,
-                                   est_state=TO_LINEAR * plotted_est)
+                                   est_state=TO_LINEAR * plotted_est,
+                                   ref=np.array([r, theta_des, 0.0, 0.0]))
 
                     if abs(u) >= U_LIMIT:
                         print(f"Voltage saturated at {u:.2f} V")
@@ -341,6 +407,10 @@ if __name__ == "__main__":
                 time.sleep(model.opt.timestep * 1)
     finally:
         if len(logger):
-            metrics = logger.metrics(x_des=X_DES)
+            metrics = logger.metrics()  # MSE against the logged reference
             logger.print_metrics(metrics)
-            logger.plot(t_max=T_PLOT, ylims=PLOT_YLIMS, metrics=metrics)  # Save plot of logged data
+            # Save plot, named by run time and mode, e.g. logs/run_20261207_170000_observer.png
+            os.makedirs(logger.log_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            plot_path = os.path.join(logger.log_dir, f"run_{stamp}_{run_tag}.png")
+            logger.plot(path=plot_path, t_max=T_PLOT, ylims=PLOT_YLIMS, metrics=metrics)

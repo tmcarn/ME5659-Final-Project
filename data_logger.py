@@ -30,17 +30,20 @@ class DataLogger:
         self._t = []
         self._x = []
         self._x_est = []
+        self._ref = []
         self._u = []
 
     def __len__(self):
         return len(self._t)
 
-    def log(self, t, state, output, est_state=None):
+    def log(self, t, state, output, est_state=None, ref=None):
         """
         Record one sample. `state` and `output` may be scalars or arrays.
 
         `est_state` (optional) is the estimated state vector, same size as
         `state`. Use NaN for any component that is not estimated.
+        `ref` (optional) is the desired state, same size as `state`; it is
+        plotted and used as the target for the MSE metric (default 0).
         """
         state = np.atleast_1d(np.asarray(state, dtype=float)).copy()
         output = np.atleast_1d(np.asarray(output, dtype=float)).copy()
@@ -48,6 +51,12 @@ class DataLogger:
             est_state = np.full(state.shape, np.nan)
         else:
             est_state = np.atleast_1d(np.asarray(est_state, dtype=float)).copy()
+        if ref is None:
+            ref = np.zeros(state.shape)
+        else:
+            ref = np.atleast_1d(np.asarray(ref, dtype=float)).copy()
+        if ref.size != len(self.state_names):
+            raise ValueError(f"Expected {len(self.state_names)} reference states, got {ref.size}")
 
         if state.size != len(self.state_names):
             raise ValueError(f"Expected {len(self.state_names)} states, got {state.size}")
@@ -59,6 +68,7 @@ class DataLogger:
         self._t.append(float(t))
         self._x.append(state)
         self._x_est.append(est_state)
+        self._ref.append(ref)
         self._u.append(output)
 
     def as_arrays(self):
@@ -76,10 +86,12 @@ class DataLogger:
 
         mse[name]   : mean((x_i - x_des_i)^2) for each state (in the logged units)
         effort      : control effort  J_u = integral of u^2 dt  (sum over outputs)
+
+        x_des: constant desired state; if None, the logged `ref` is used.
         """
         t, X, _, U = self.as_arrays()
         if x_des is None:
-            x_des = np.zeros(X.shape[1])
+            x_des = np.array(self._ref)
         err = X - np.asarray(x_des, dtype=float)
         mse = {name: float(np.mean(err[:, i] ** 2)) for i, name in enumerate(self.state_names)}
 
@@ -119,6 +131,7 @@ class DataLogger:
         names = self.state_names + self.output_names
         cols = np.hstack([X, U])
         n_x = len(self.state_names)
+        R = np.array(self._ref) if self._ref else np.zeros((0, n_x))
 
         fig = Figure(figsize=(8, 1.8 * len(names)))
         axes = np.atleast_1d(fig.subplots(len(names), 1, sharex=True))
@@ -126,9 +139,12 @@ class DataLogger:
             # Estimate, if this state has one
             if i < n_x and not np.all(np.isnan(X_est[:, i])):
                 ax.plot(t, X_est[:, i], color="C1", linewidth=0.8, label="estimated")
+            # Reference, if it is ever nonzero
+            if i < n_x and np.any(R[:, i] != 0):
+                ax.plot(t, R[:, i], "k--", linewidth=1.0, label="reference")
             # Actual drawn last so it sits on top
             ax.plot(t, cols[:, i], color="C0", zorder=3, label="actual")
-            if i < n_x and not np.all(np.isnan(X_est[:, i])):
+            if i < n_x and (not np.all(np.isnan(X_est[:, i])) or np.any(R[:, i] != 0)):
                 ax.legend(loc="upper right", fontsize=8)
             ax.set_ylabel(name)
             if metrics is not None:
