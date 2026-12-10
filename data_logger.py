@@ -107,7 +107,7 @@ class DataLogger:
             print(f"  MSE {name:16s} {v:.3e}")
         print(f"  Effort  int(u^2)dt   {metrics['effort']:.3f}")
 
-    def plot(self, path=None, t_max=None, ylims=None, metrics=None):
+    def plot(self, path=None, t_max=None, ylims=None, metrics=None, spans=None):
         """
         Save a plot of each state and output vs. time to a PNG. Returns the path.
 
@@ -116,6 +116,8 @@ class DataLogger:
                from different runs share the same scale.
         metrics: optional dict from metrics(); MSE is shown on each state's
                  subplot and the effort on the output subplot.
+        spans: optional list of (t_start, t_end, label) time windows, shaded on
+               every subplot (e.g. when a disturbance force is applied).
 
         Uses matplotlib's Figure directly (no pyplot / GUI backend), so it is
         safe to call from mjpython's worker thread.
@@ -136,6 +138,12 @@ class DataLogger:
         fig = Figure(figsize=(8, 1.8 * len(names)))
         axes = np.atleast_1d(fig.subplots(len(names), 1, sharex=True))
         for i, (ax, name) in enumerate(zip(axes, names)):
+            # Shaded time windows (e.g. disturbance push), labeled on the top subplot
+            for t0, t1, span_label in (spans or []):
+                ax.axvspan(t0, t1, color="C3", alpha=0.2, lw=0,
+                           label=span_label if i == 0 else None)
+                for tb in (t0, t1):
+                    ax.axvline(tb, color="C3", lw=0.8, ls=":")
             # Estimate, if this state has one
             if i < n_x and not np.all(np.isnan(X_est[:, i])):
                 ax.plot(t, X_est[:, i], color="C1", linewidth=0.8, label="estimated")
@@ -144,7 +152,8 @@ class DataLogger:
                 ax.plot(t, R[:, i], "k--", linewidth=1.0, label="reference")
             # Actual drawn last so it sits on top
             ax.plot(t, cols[:, i], color="C0", zorder=3, label="actual")
-            if i < n_x and (not np.all(np.isnan(X_est[:, i])) or np.any(R[:, i] != 0)):
+            if (i < n_x and (not np.all(np.isnan(X_est[:, i])) or np.any(R[:, i] != 0))) \
+                    or (i == 0 and spans):
                 ax.legend(loc="upper right", fontsize=8)
             ax.set_ylabel(name)
             if metrics is not None:

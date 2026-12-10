@@ -154,6 +154,30 @@ Kc = place(A, B, poles)     % Continuous-time state feedback gain (for compariso
 Kd = place(Ad, Bd, poles_z) % Discrete-time state feedback gain, u[k] = -Kd*xhat[k]
 abs(eig(Ad - Bd*Kd))        % all < 1
 
+% Controller Design (Pole Placement with Integral Action on wheel position)
+% Integrator state z accumulates the position error (forward Euler):
+%   z[k+1] = z[k] + Ts*(phi[k] - phi_ref[k])
+% Augmented state xi = [phi; theta; dphi; dtheta; z]:
+%   xi[k+1] = AI*xi[k] + BI*u[k] + [0; 0; 0; 0; -Ts]*phi_ref[k]
+% Control law (K and Ki designed together):
+%   u[k] = -KI*xhat[k] - Ki*z[k] + G*r[k],  G = KI(1)/r
+% Only phi is integrated: integrating theta would stop the robot leaning to
+% balance a CG offset, and integrating dtheta adds nothing (int dtheta = theta).
+AI = [Ad, zeros(4,1);
+      Ts*[1 0 0 0], 1];
+BI = [Bd; 0];
+
+rank(ctrb(AI, BI))   % should be 5
+
+% Same controller poles plus a slow integrator pole (slowest pole, so the
+% integrator only removes the steady offset and doesn't fight balancing)
+int_pole = -2;
+poles_I_z = exp([poles; int_pole] * Ts);
+Kaug = place(AI, BI, poles_I_z);
+KI = Kaug(1:4)   % state feedback gain (redesigned with the integrator)
+Ki = Kaug(5)     % integral gain
+abs(eig(AI - BI*Kaug))   % all < 1
+
 % Controller Design (LQR)
 % Weighing Q and R using Bryson's Rule
 max_displacement = 1 % meters

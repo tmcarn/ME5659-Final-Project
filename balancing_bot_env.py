@@ -259,6 +259,41 @@ class ObserverBasedController(LinearStateFeedbackController):
         return u
 
 
+class IntegralObserverController(ObserverBasedController):
+    """Luenberger observer + state feedback with integral action on wheel position.
+
+    z[k+1] = z[k] + TS*(phi_hat[k] - phi_ref[k]),   phi_ref = r / WHEEL_RADIUS
+    u[k]   = -K x_hat[k] - Ki z[k] + G r[k]
+
+    K and Ki are designed together (MATLAB: "Pole Placement with Integral Action"),
+    poles [-5.1 -5.2 -25.1 -25.2] plus the integrator pole at -2. Anti-windup: z is
+    frozen while u is saturated.
+    """
+    # From MATLAB/balbot_linearized_model_dc.m (KI, Ki)
+    K_INT = np.array([-5.925889629, -54.58074289, -2.267100083, -6.438627623])
+    KI_INT = -6.090531135
+
+    def __init__(self, limit=5.0, K=None, Ki=None):
+        """K, Ki default to the jointly designed gains above."""
+        super().__init__(limit=limit, K=self.K_INT if K is None else K)
+        self.Ki = self.KI_INT if Ki is None else Ki
+        self.z = 0.0  # integrated position error [rad s]
+
+    def compute_control(self, x, r=0.0):
+        """One control tick: u from the current estimate, then advance z and the observer."""
+        y = self.C @ x  # Raw measurements [psi, theta, dpsi, dtheta]
+        u_unsat = -self.K @ self.x_hat - self.Ki * self.z + self.G * r
+        u = float(np.clip(u_unsat, -self.limit, self.limit))
+
+        # Anti-windup: only integrate while u is not saturated
+        if abs(u_unsat) < self.limit:
+            self.z += self.TS * (self.x_hat[0] - r / WHEEL_RADIUS)
+
+        self.x_hat = (self.Ad @ self.x_hat + self.Bd * u
+                      + self.Ld @ (y - self.C @ self.x_hat))
+        return u
+
+
 class DisturbanceObserverController(ObserverBasedController):
     """Observer-based controller with an input-disturbance state.
 
@@ -316,17 +351,20 @@ class DisturbanceObserverController(ObserverBasedController):
 
 if __name__ == "__main__":
     import argparse
+    import contextlib
     import os
     from datetime import datetime
 
     parser = argparse.ArgumentParser(description="Pyclops balancing simulation")
     parser.add_argument("--controller",
-                        choices=["observer", "direct", "disturbance", "disturbance-est"],
+                        choices=["observer", "direct", "disturbance", "disturbance-est",
+                                 "integral"],
                         default="observer",
                         help="observer: discrete Luenberger observer; direct: u = -K x on "
                              "the sensor state; disturbance: observer with a disturbance "
                              "state, u = -K x_hat - d_hat; disturbance-est: same observer "
-                             "but d_hat is only estimated, not cancelled")
+                             "but d_hat is only estimated, not cancelled; integral: "
+                             "observer with integral action on position (its own K, Ki)")
     parser.add_argument("--true-state", action="store_true",
                         help="feed the TRUE MuJoCo state instead of the sensor "
                              "estimate (no noise, quantization or comp. filter)")
@@ -342,6 +380,18 @@ if __name__ == "__main__":
                         help="length of the logged/plotted window [s] (default 5.0)")
     parser.add_argument("--auto-close", action="store_true",
                         help="close the viewer after --t-plot seconds (for scripted runs)")
+    parser.add_argument("--headless", action="store_true",
+                        help="run without the viewer, as fast as possible, for --t-plot "
+                             "seconds (works with plain python, no mjpython needed)")
+    parser.add_argument("--push", type=float, default=0.0, metavar="N",
+                        help="disturbance force [N] on the body's center of mass, "
+                             "+ = forward (default 0: no push)")
+    parser.add_argument("--push-time", type=float, default=2.0, metavar="T_S",
+                        help="time the push starts [s] (default 2.0)")
+    parser.add_argument("--push-duration", type=float, default=0.1, metavar="T_S",
+                        help="how long the push lasts [s] (default 0.1)")
+    parser.add_argument("--no-plot", action="store_true",
+                        help="don't save the plot (metrics are still printed)")
     args = parser.parse_args()
 
     K = np.array([-3.0605, -44.0770, -1.7432, -5.0844])  # state feedback gain for u = -K x
@@ -374,9 +424,15 @@ if __name__ == "__main__":
     elif args.controller.startswith("disturbance"):
         controller = DisturbanceObserverController(limit=U_LIMIT, K=K,
                                                    cancel=(args.controller == "disturbance"))
+    elif args.controller == "integral":
+        controller = IntegralObserverController(limit=U_LIMIT)  # jointly designed K, Ki
     else:
         controller = LinearStateFeedbackController(K, limit=U_LIMIT)
     controller.G = G
+    if args.controller == "integral":
+        # Its K differs from the K above, so G = k_phi / r_wheel from its own K
+        controller.G = controller.K[0] / WHEEL_RADIUS
+        print(f"Integral controller: G = {controller.G:.4f} V/m, Ki = {controller.Ki:.4f}")
     # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
     run_tag = args.controller + ("_true" if args.true_state else "")
     print(f"Controller: {args.controller}, state: {'true' if args.true_state else 'sensors'}")
@@ -404,6 +460,17 @@ if __name__ == "__main__":
         run_tag += f"_step{s:g}m"
         if args.ramp_time > 0.0:
             run_tag += f"_ramp{args.ramp_time:g}s"
+    if args.push != 0.0:
+        run_tag += f"_push{args.push:g}N"
+        PLOT_YLIMS = None  # push responses vary a lot with N: let matplotlib autoscale
+
+    # Disturbance push: horizontal force on the body's center of mass. MuJoCo applies
+    # xfrc_applied (world frame) at the body's COM; forward is world -y.
+    BODY_ID = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+
+    def apply_push(t):
+        active = args.push_time <= t < args.push_time + args.push_duration
+        data.xfrc_applied[BODY_ID, :3] = [0.0, -args.push if active else 0.0, 0.0]
 
     def reference(t):
         """
@@ -420,20 +487,27 @@ if __name__ == "__main__":
     logger = DataLogger(state_names=("x [m]", "theta [rad]", "x_dot [m/s]", "dtheta [rad/s]"),
                         output_names=("V [V]",))
 
+    FALL_ANGLE = math.pi / 2.0     # rad, |theta| above this counts as fallen
+    max_abs_theta = 0.0  # largest |theta| seen, to detect a fall
+
     # --- Main loop ---
     try:
-        with mujoco.viewer.launch_passive(model, data) as viewer:
+        # --headless: no viewer, no real-time sleep, stops after T_PLOT
+        viewer_ctx = (contextlib.nullcontext() if args.headless
+                      else mujoco.viewer.launch_passive(model, data))
+        with viewer_ctx as viewer:
             step = 0
             print_interval = 1  # in control ticks
 
-            while viewer.is_running():
-                if args.auto_close and data.time > T_PLOT:
+            while args.headless or viewer.is_running():
+                if (args.auto_close or args.headless) and data.time > T_PLOT:
                     break
                 # Sample sensors and update the control only on control ticks.
                 # (estimate_state advances the comp. filter and encoder finite
                 # difference, so it must be called once per tick, not every step.)
                 if step % N_CTRL == 0:
                     state = env.get_true_state()
+                    max_abs_theta = max(max_abs_theta, abs(state[1]))
                     est_state = env.estimate_state()
 
                     # Plot the observer's x_hat (the estimate u is computed from) if there is one
@@ -453,11 +527,11 @@ if __name__ == "__main__":
                                    est_state=TO_LINEAR * plotted_est,
                                    ref=np.array([r, theta_des, 0.0, 0.0]))
 
-                    if abs(u) >= U_LIMIT:
+                    if abs(u) >= U_LIMIT and not args.headless:
                         print(f"Voltage saturated at {u:.2f} V")
                     env.apply_control(u)  # held until the next tick (ZOH)
 
-                    if (step // N_CTRL) % print_interval == 0:
+                    if not args.headless and (step // N_CTRL) % print_interval == 0:
                         print(f"Time: {data.time:6.2f}  "
                               f"x: {WHEEL_RADIUS * state[0]:7.4f} "
                               f"Theta: {state[1]:7.3f} "
@@ -466,17 +540,25 @@ if __name__ == "__main__":
                               f"V: {u:7.3f}")
 
                 # Step physics ONCE
+                apply_push(data.time)
                 mujoco.mj_step(model, data)
 
                 step += 1
-                viewer.sync()
-                time.sleep(model.opt.timestep * 1)
+                if not args.headless:
+                    viewer.sync()
+                    time.sleep(model.opt.timestep * 1)
     finally:
         if len(logger):
             metrics = logger.metrics()  # MSE against the logged reference
             logger.print_metrics(metrics)
-            # Save plot, named by run time and mode, e.g. logs/run_20261207_170000_observer.png
-            os.makedirs(logger.log_dir, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            plot_path = os.path.join(logger.log_dir, f"run_{stamp}_{run_tag}.png")
-            logger.plot(path=plot_path, t_max=T_PLOT, ylims=PLOT_YLIMS, metrics=metrics)
+            print(f"Max |theta| {max_abs_theta:.4f} rad"
+                  + ("  FELL" if max_abs_theta > FALL_ANGLE else ""))
+            if not args.no_plot:
+                # Save plot, named by run time and mode, e.g. logs/run_20261207_170000_observer.png
+                os.makedirs(logger.log_dir, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                plot_path = os.path.join(logger.log_dir, f"run_{stamp}_{run_tag}.png")
+                spans = ([(args.push_time, args.push_time + args.push_duration,
+                           f"push {args.push:g} N")] if args.push != 0.0 else None)
+                logger.plot(path=plot_path, t_max=T_PLOT, ylims=PLOT_YLIMS, metrics=metrics,
+                            spans=spans)
