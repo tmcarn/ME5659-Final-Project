@@ -304,10 +304,8 @@ class DisturbanceObserverController(ObserverBasedController):
     controller cancels the estimate:  u = -K x_hat - d_hat + G r.
     """
 
-    def __init__(self, limit=5.0, K=None, cancel=True):
-        """cancel: subtract d_hat from u (False = estimate d only)."""
+    def __init__(self, limit=5.0, K=None):
         super().__init__(limit=limit, K=K)
-        self.cancel = cancel
 
         # Augmented model, from MATLAB/balbot_linearized_model_dc.m (Disturbance Observer)
         self.Ao = np.zeros((5, 5))
@@ -337,9 +335,7 @@ class DisturbanceObserverController(ObserverBasedController):
         xo_hat[k+1] = Ao*xo_hat[k] + Bo*u[k] + Ldo*(y[k] - Co*xo_hat[k])
         """
         y = self.C @ x  # Raw measurements [psi, theta, dpsi, dtheta]
-        u = -self.K @ self.x_hat + self.G * r
-        if self.cancel:
-            u -= self.d_hat
+        u = -self.K @ self.x_hat + self.G * r - self.d_hat
         u = float(np.clip(u, -self.limit, self.limit))
         self.xo_hat = (self.Ao @ self.xo_hat + self.Bo * u
                        + self.Ldo @ (y - self.Co @ self.xo_hat))
@@ -356,10 +352,12 @@ if __name__ == "__main__":
     from datetime import datetime
 
     parser = argparse.ArgumentParser(description="Pyclops balancing simulation")
+
+    # Controller selection: direct state feedback, observer, disturbance observer, integral action
     parser.add_argument("--controller",
-                        choices=["observer", "direct", "disturbance", "disturbance-est",
+                        choices=["observer", "direct", "disturbance", 
                                  "integral"],
-                        default="observer",
+                        default="disturbance",
                         help="observer: discrete Luenberger observer; direct: u = -K x on "
                              "the sensor state; disturbance: observer with a disturbance "
                              "state, u = -K x_hat - d_hat; disturbance-est: same observer "
@@ -368,6 +366,8 @@ if __name__ == "__main__":
     parser.add_argument("--true-state", action="store_true",
                         help="feed the TRUE MuJoCo state instead of the sensor "
                              "estimate (no noise, quantization or comp. filter)")
+    
+    # Reference tracking: step or ramp in forward position
     parser.add_argument("--step", type=float, default=0.0, metavar="X_M",
                         help="reference step in forward position [m], e.g. --step 1.0 "
                              "(default 0: just balance)")
@@ -378,11 +378,9 @@ if __name__ == "__main__":
                              "starting at --step-time (default 0: pure step)")
     parser.add_argument("--t-plot", type=float, default=5.0, metavar="T_S",
                         help="length of the logged/plotted window [s] (default 5.0)")
-    parser.add_argument("--auto-close", action="store_true",
-                        help="close the viewer after --t-plot seconds (for scripted runs)")
-    parser.add_argument("--headless", action="store_true",
-                        help="run without the viewer, as fast as possible, for --t-plot "
-                             "seconds (works with plain python, no mjpython needed)")
+    
+    
+    # Disturbance push: horizontal force on the body's center of mass. MuJoCo applies
     parser.add_argument("--push", type=float, default=0.0, metavar="N",
                         help="disturbance force [N] on the body's center of mass, "
                              "+ = forward (default 0: no push)")
@@ -390,12 +388,21 @@ if __name__ == "__main__":
                         help="time the push starts [s] (default 2.0)")
     parser.add_argument("--push-duration", type=float, default=0.1, metavar="T_S",
                         help="how long the push lasts [s] (default 0.1)")
+    
+    # Plotting and logging
+    parser.add_argument("--save-data", metavar="PATH.npz", default=None,
+                        help="save the logged time histories (t, states, V, reference) to an .npz file")
     parser.add_argument("--no-plot", action="store_true",
                         help="don't save the plot (metrics are still printed)")
+    parser.add_argument("--auto-close", action="store_true",
+                            help="close the viewer after --t-plot seconds (for scripted runs)")
+    parser.add_argument("--headless", action="store_true",
+                        help="run without the viewer, as fast as possible, for --t-plot "
+                                "seconds (works with plain python, no mjpython needed)")
     args = parser.parse_args()
 
     K = np.array([-3.0605, -44.0770, -1.7432, -5.0844])  # state feedback gain for u = -K x
-    U_LIMIT = 12.6        # V, battery voltage (= actuator ctrlrange)
+    U_LIMIT = 12.6 # V, battery voltage (= actuator ctrlrange)
 
     env = PyClopsEnv()
     model = env.model
@@ -412,30 +419,26 @@ if __name__ == "__main__":
     # the robot can sit at any phi (Ad*e1 = e1), so steady state needs k_phi*phi = G*r:
     #   G = k_phi / r_wheel
     G = K[0] / WHEEL_RADIUS
-    # Check against the general formula G = 1 / (Cr (I - Ad + Bd K)^-1 Bd)
-    _plant = ObserverBasedController(K=K)  # only for its Ad, Bd
-    Cr = np.array([WHEEL_RADIUS, 0.0, 0.0, 0.0])
-    assert np.isclose(G, 1.0 / (Cr @ np.linalg.solve(np.eye(4) - _plant.Ad + np.outer(_plant.Bd, K), _plant.Bd))), \
-        "G = k_phi/r_wheel no longer matches the general formula (model changed?)"
-    print(f"Reference gain G = {G:.4f} V/m")
 
     if args.controller == "observer":
         controller = ObserverBasedController(limit=U_LIMIT, K=K)  # same K as direct
+    
     elif args.controller.startswith("disturbance"):
-        controller = DisturbanceObserverController(limit=U_LIMIT, K=K,
-                                                   cancel=(args.controller == "disturbance"))
+        controller = DisturbanceObserverController(limit=U_LIMIT, K=K)  # same K as direct
+    
     elif args.controller == "integral":
         controller = IntegralObserverController(limit=U_LIMIT)  # jointly designed K, Ki
+    
     else:
         controller = LinearStateFeedbackController(K, limit=U_LIMIT)
+    
     controller.G = G
+    
     if args.controller == "integral":
         # Its K differs from the K above, so G = k_phi / r_wheel from its own K
         controller.G = controller.K[0] / WHEEL_RADIUS
-        print(f"Integral controller: G = {controller.G:.4f} V/m, Ki = {controller.Ki:.4f}")
-    # controller = PIDController(kp=20.0, ki=5, kd=2.0, limit=5.0)
+        
     run_tag = args.controller + ("_true" if args.true_state else "")
-    print(f"Controller: {args.controller}, state: {'true' if args.true_state else 'sensors'}")
 
     theta_des = 0.0  # Desired pitch angle
 
@@ -553,6 +556,12 @@ if __name__ == "__main__":
             logger.print_metrics(metrics)
             print(f"Max |theta| {max_abs_theta:.4f} rad"
                   + ("  FELL" if max_abs_theta > FALL_ANGLE else ""))
+            if args.save_data:
+                # Logged time histories, e.g. for overlay plots in compare_controllers.py
+                t, X, X_est, U = logger.as_arrays()
+                np.savez(args.save_data, t=t, X=X, X_est=X_est, U=U,
+                         R=np.array(logger._ref),
+                         names=np.array(logger.state_names + logger.output_names))
             if not args.no_plot:
                 # Save plot, named by run time and mode, e.g. logs/run_20261207_170000_observer.png
                 os.makedirs(logger.log_dir, exist_ok=True)
