@@ -2,7 +2,7 @@ import mujoco
 import mujoco.viewer
 import time
 import numpy as np
-from data_logger import DataLogger
+from data_logger_copy import DataLogger
 from scipy.linalg import solve_discrete_are
 
 # Encoder resolution
@@ -183,7 +183,7 @@ if __name__ == "__main__":
     U_LIMIT = 12.6
     
     #change this to get a step input
-    STEP_TEST = False
+    STEP_TEST = True
     STEP_TIME = 2.0
     STEP_SIZE = 0.5
     
@@ -230,7 +230,8 @@ if __name__ == "__main__":
                 data.ctrl[0] = voltage
                 data.ctrl[1] = -voltage
 
-                logger.log(data.time, state, voltage, est_state = est_state)
+                desired_state = np.array([x_des[0], 0.0, 0.0, 0.0])
+                logger.log(data.time, state, voltage, est_state = est_state, des_state = desired_state)
 
                 if step % print_interval == 0:
                     print(f"Time: {data.time:6.2f}  "
@@ -251,4 +252,6 @@ if __name__ == "__main__":
         print("Number of logged data points:", len(logger))
     finally:
         if len(logger):
-            logger.plot()
+            metrics = logger.metrics()
+            logger.print_metrics(metrics)
+            logger.plot(metrics=metrics)
