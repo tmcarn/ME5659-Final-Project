@@ -21,9 +21,28 @@
         <light pos="0 0 3.5" dir="0 0 -1" directional="true" />
         <geom name="floor" size="0 0 0.05" pos="0 0 0" type="plane" material="groundplane" />
 
-        <!-- Fixed side view in the sagittal (y-z) plane: looks along -x (the axle) from
-             the left-wheel side, centered on the robot's start position. Forward (-y) is
-             to the left of the image. -->
+        <!-- Fixed side views in the sagittal (y-z) plane: look along -x (the axle) from
+             the left-wheel side. Forward (-y) is to the left of the image. -->
+        <!-- Close-up on the start position, for balancing and push tests -->
         <camera name="side" pos="1 0 0.08" xyaxes="0 1 0 0 0 1" fovy="45" />
+        <!-- Wide view for the 1 m ramp: centered between the start (y = 0) and the
+             target (y = -1), fits about -1.4 m to +0.2 m incl. overshoot -->
+        <camera name="side_wide" pos="1.6 -0.6 0.12" xyaxes="0 1 0 0 0 1" fovy="45" />
+
+        <!-- Ghost of the target: translucent copy of the robot, upright at the
+             reference position r(t). Mocap body (moved from Python every step) with
+             no collisions, so it does not affect the physics. Same frames as robot_dc.xml. -->
+        <body name="ghost" mocap="true" pos="0 0 0.0372">
+            <geom type="mesh" mesh="base_link" contype="0" conaffinity="0" group="2"
+                  rgba="0.2 0.9 0.3 0.3" />
+            <body pos="0 0 0" quat="0.5 0.5 0.5 0.5">
+                <geom type="mesh" mesh="dof_right_wheel" quat="0.5 -0.5 -0.5 -0.5"
+                      contype="0" conaffinity="0" group="2" rgba="0.2 0.9 0.3 0.3" />
+            </body>
+            <body pos="0.1 0 0" quat="0.5 -0.5 -0.5 0.5">
+                <geom type="mesh" mesh="dof_left_wheel" pos="0 0 0.1" quat="0.5 0.5 0.5 -0.5"
+                      contype="0" conaffinity="0" group="2" rgba="0.2 0.9 0.3 0.3" />
+            </body>
+        </body>
     </worldbody>
 </mujoco>

@@ -178,28 +178,6 @@ KI = Kaug(1:4)   % state feedback gain (redesigned with the integrator)
 Ki = Kaug(5)     % integral gain
 abs(eig(AI - BI*Kaug))   % all < 1
 
-% Controller Design (LQR)
-% Weighing Q and R using Bryson's Rule
-max_displacement = 1 % meters
-
-max_x = 1./[(max_displacement/r) deg2rad(10) 0.5 0.5].^2;
-max_u = 1^2;
-Q = diag(max_x)
-R = 1/max_u
-
-% Compute discrete-time LQR gain and closed-loop poles
-[K_lqr, S_lqr, poles_lqr] = dlqr(Ad, Bd, Q, R)
-abs(poles_lqr)
-
-% Estimator Design (LQE/Kalman Filter)
-
-
-
-
-
-
-
-
 
 % Observer Design (discrete-time Luenberger observer, predictor form)
 %   xhat[k+1] = Ad*xhat[k] + Bd*u[k] + Ld*(y[k] - C*xhat[k])

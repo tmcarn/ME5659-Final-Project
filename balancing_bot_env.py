@@ -178,21 +178,74 @@ class PIDController:
         self.limit = limit
         self.integral = 0.0
         self.prev_error = 0.0
- 
-    def compute(self, error, dt):
+
+    def compute(self, error, dt, measurement_rate=None):
         if dt <= 0:
             return 0.0
- 
-        self.integral += error * dt
 
-        # Anti-windup clamp
-        self.integral = np.clip(self.integral, -self.limit / self.ki if self.ki != 0 else 0,
-                                                self.limit / self.ki if self.ki != 0 else 0)
-        derivative = (error - self.prev_error) / dt
+        if measurement_rate is not None:
+            derivative = -measurement_rate
+        else:
+            derivative = (error - self.prev_error) /dt
+
         self.prev_error = error
- 
-        output = self.kp * error + self.ki * self.integral + self.kd * derivative
+
+        output = (self.kp * error + self.ki * self.integral + self.kd * derivative)
+
+        if self.ki != 0:
+            proposed_integral = self.integral + error * dt
+            proposed_output = (self.kp * error + self.ki * proposed_integral+ self.kd * derivative)
+            if abs(proposed_output) < self.limit:
+                self.integral = proposed_integral
+
         return np.clip(output, -self.limit, self.limit)
+
+class CascadePIDController:
+    """Cascaded PID baseline: position loop -> pitch setpoint -> pitch loop -> torque -> voltage.
+
+    Outer loop: position error e_x = r - x [m] -> desired lean theta_des [rad]
+                (to drive forward the robot must lean forward, so theta_des has the
+                same sign as e_x; the D term uses the measured x_dot, not d(e_x)/dt).
+    Inner loop: pitch error theta_des - theta [rad] -> wheel torque tau [N m]
+                (D term uses the measured theta_dot from the gyro).
+    Motor:      tau is turned into a voltage by inverting the DC motor model in
+                robot_dc.xml (per motor): tau_m = 0.15*V - 0.045*dpsi, so
+                V = (-tau + 0.045*dpsi) / 0.15, i.e. back-EMF is fed forward.
+
+    Call compute_control once per control period TS; hold u in between (ZOH).
+    """
+    TS = 0.005           # s, control period
+    MOTOR_GAIN = 0.15    # N m / V      (Ng*Kt/Rm, actuator gainprm)
+    MOTOR_BEMF = 0.045   # N m s / rad  (Ng^2*Kt*Kb/Rm, -actuator biasprm)
+
+    def __init__(self, outer_kp=0.5, outer_ki=0.05, outer_kd=0.5,
+                 inner_kp=20.0, inner_ki=5.0, inner_kd=2.0,
+                 theta_limit=0.15, limit=12.6):
+        self.limit = limit   # V
+        self.G = 0.0         # unused (reference enters through the position error)
+        # Outer: position [m] -> theta_des [rad], limited to +-theta_limit
+        self.position_controller = PIDController(kp=outer_kp, ki=outer_ki, kd=outer_kd,
+                                                 limit=theta_limit)
+        # Inner: pitch [rad] -> torque [N m], limited to the torque at full voltage
+        self.pitch_controller = PIDController(kp=inner_kp, ki=inner_ki, kd=inner_kd,
+                                              limit=self.MOTOR_GAIN * limit)
+
+    def compute_control(self, state, r=0.0):
+        """state = [phi, theta, dphi, dtheta]; r = reference forward position [m]."""
+        phi, theta, dphi, dtheta = state
+        x = WHEEL_RADIUS * phi
+        x_dot = WHEEL_RADIUS * dphi
+        dpsi = dphi - dtheta   # wheel rate relative to the body (what the motor sees)
+
+        # Outer loop: position error -> desired lean
+        theta_des = self.position_controller.compute(r - x, self.TS, measurement_rate=x_dot)
+
+        # Inner loop: pitch error -> wheel torque
+        tau = self.pitch_controller.compute(theta_des - theta, self.TS, measurement_rate=dtheta)
+
+        # Torque -> voltage (invert the motor model, feed forward back-EMF)
+        u = (-tau + self.MOTOR_BEMF * dpsi) / self.MOTOR_GAIN
+        return float(np.clip(u, -self.limit, self.limit))
 
 class LinearStateFeedbackController:
     '''
@@ -345,18 +398,73 @@ class DisturbanceObserverController(ObserverBasedController):
 
 
 
+class VideoRecorder:
+    """Offscreen MuJoCo renderer that writes an MP4.
+
+    Frames are taken every 1/fps seconds of SIM time, so the video plays at real
+    speed. Uses ffmpeg (H.264, plays in QuickTime/VS Code) if it is installed,
+    otherwise OpenCV's mp4v writer.
+    """
+
+    def __init__(self, model, path, camera="side", fps=30, width=960, height=720):
+        import shutil
+        import subprocess
+
+        self.path, self.camera, self.fps = path, camera, fps
+        # Offscreen framebuffer defaults to 640x480; enlarge it for this resolution
+        model.vis.global_.offwidth = max(model.vis.global_.offwidth, width)
+        model.vis.global_.offheight = max(model.vis.global_.offheight, height)
+        self.renderer = mujoco.Renderer(model, height, width)
+        self.next_t = 0.0
+        self.n_frames = 0
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            self.proc = subprocess.Popen(
+                [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                 "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", path],
+                stdin=subprocess.PIPE)
+            self.writer = None
+        else:
+            import cv2
+            self.proc = None
+            self.writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps,
+                                          (width, height))
+
+    def maybe_capture(self, data):
+        """Render a frame if the next frame time has been reached."""
+        if data.time + 1e-9 < self.next_t:
+            return
+        self.next_t += 1.0 / self.fps
+        self.renderer.update_scene(data, camera=self.camera)
+        frame = self.renderer.render()
+        if self.proc is not None:
+            self.proc.stdin.write(frame.tobytes())
+        else:
+            self.writer.write(frame[:, :, ::-1])  # RGB -> BGR for OpenCV
+        self.n_frames += 1
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.stdin.close()
+            self.proc.wait()
+        else:
+            self.writer.release()
+        self.renderer.close()
+        print(f"Saved video ({self.n_frames} frames) to {self.path}")
+
+
 if __name__ == "__main__":
     import argparse
     import contextlib
     import os
-    from datetime import datetime
 
     parser = argparse.ArgumentParser(description="Pyclops balancing simulation")
 
     # Controller selection: direct state feedback, observer, disturbance observer, integral action
     parser.add_argument("--controller",
-                        choices=["observer", "direct", "disturbance", 
-                                 "integral"],
+                        choices=["observer", "direct", "disturbance",
+                                 "integral", "pid"],
                         default="disturbance",
                         help="observer: discrete Luenberger observer; direct: u = -K x on "
                              "the sensor state; disturbance: observer with a disturbance "
@@ -392,6 +500,15 @@ if __name__ == "__main__":
     # Plotting and logging
     parser.add_argument("--save-data", metavar="PATH.npz", default=None,
                         help="save the logged time histories (t, states, V, reference) to an .npz file")
+    parser.add_argument("--video", action="store_true",
+                        help="record an MP4 of the first --t-plot seconds to logs/ "
+                             "(rendered offscreen, works with --headless)")
+    parser.add_argument("--video-camera", default="side", metavar="NAME",
+                        help="camera to record from (default: side)")
+    parser.add_argument("--video-path", default=None, metavar="PATH.mp4",
+                        help="record a video to this file (implies --video)")
+    parser.add_argument("--video-fps", type=int, default=30, metavar="FPS",
+                        help="video frame rate (default 30)")
     parser.add_argument("--no-plot", action="store_true",
                         help="don't save the plot (metrics are still printed)")
     parser.add_argument("--auto-close", action="store_true",
@@ -428,17 +545,25 @@ if __name__ == "__main__":
     
     elif args.controller == "integral":
         controller = IntegralObserverController(limit=U_LIMIT)  # jointly designed K, Ki
-    
+
+    elif args.controller == "pid":
+        controller = CascadePIDController(limit=U_LIMIT)  # cascaded PID baseline (no K)
+
     else:
         controller = LinearStateFeedbackController(K, limit=U_LIMIT)
     
-    controller.G = G
-    
+    if not args.controller.startswith("pid"):
+        controller.G = G
+
     if args.controller == "integral":
         # Its K differs from the K above, so G = k_phi / r_wheel from its own K
         controller.G = controller.K[0] / WHEEL_RADIUS
         
-    run_tag = args.controller + ("_true" if args.true_state else "")
+    # Output files: logs/plots/<test>/<run>.png and logs/videos/<test>/<run>.mp4,
+    # where <test> describes the scenario (balance, step1m_ramp1s, push10N) and <run>
+    # the controller. A new run of the same test and controller overwrites the old one.
+    run_name = args.controller + ("_true" if args.true_state else "")
+    test_parts = []
 
     theta_des = 0.0  # Desired pitch angle
 
@@ -447,11 +572,11 @@ if __name__ == "__main__":
     # linear displacement x = r*phi [m] and velocity x_dot = r*dphi [m/s].
     T_PLOT = args.t_plot  # s, only the first T_PLOT seconds are logged and plotted
     TO_LINEAR = np.array([WHEEL_RADIUS, 1.0, WHEEL_RADIUS, 1.0])  # [phi, theta, dphi, dtheta] -> [x, theta, x_dot, dtheta]
-    PLOT_YLIMS = {"x [m]": (-0.02, 0.02),
-                  "theta [rad]": (-0.04, 0.04),
-                  "x_dot [m/s]": (-0.12, 0.12),
-                  "dtheta [rad/s]": (-0.6, 0.6),
-                  "V [V]": (-3.0, 3.0)}
+    PLOT_YLIMS = {"x [m]": (-0.04, 0.04),
+                  "theta [rad]": (-0.08, 0.08),
+                  "x_dot [m/s]": (-0.20, 0.20),
+                  "dtheta [rad/s]": (-0.12, 0.12),
+                  "V [V]": (-10.0, 10.0)}
     if args.step != 0.0:
         # Fixed scales for step runs, sized for the step
         s = args.step
@@ -460,12 +585,14 @@ if __name__ == "__main__":
         PLOT_YLIMS["theta [rad]"] = (-0.3, 0.3)
         PLOT_YLIMS["dtheta [rad/s]"] = (-2.0, 2.0)
         PLOT_YLIMS["V [V]"] = (-U_LIMIT, U_LIMIT)
-        run_tag += f"_step{s:g}m"
+        test_parts.append(f"step{s:g}m")
         if args.ramp_time > 0.0:
-            run_tag += f"_ramp{args.ramp_time:g}s"
+            test_parts.append(f"ramp{args.ramp_time:g}s")
     if args.push != 0.0:
-        run_tag += f"_push{args.push:g}N"
+        test_parts.append(f"push{args.push:g}N")
         PLOT_YLIMS = None  # push responses vary a lot with N: let matplotlib autoscale
+    test_name = "_".join(test_parts) or "balance"
+    print(f"Test: {test_name}")  # compare_controllers.py reads this to find the folders
 
     # Disturbance push: horizontal force on the body's center of mass. MuJoCo applies
     # xfrc_applied (world frame) at the body's COM; forward is world -y.
@@ -487,11 +614,33 @@ if __name__ == "__main__":
             return args.step
         return args.step * min(1.0, (t - args.step_time) / args.ramp_time)
 
+    # Ghost of the target (mocap body in scene_dc.xml): upright robot fixed at the
+    # final target position, x = args.step (x = 0 for a push: where it should return).
+    # Hidden for plain balancing, where it would just sit on top of the robot.
+    ghost_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ghost")
+    ghost_mocap = model.body_mocapid[ghost_body] if ghost_body >= 0 else -1
+    if ghost_mocap >= 0:
+        data.mocap_pos[ghost_mocap, 1] = -args.step  # forward is world -y
+        if args.step == 0.0 and args.push == 0.0:
+            ghost_tree = {b for b in range(model.nbody)
+                          if b == ghost_body or model.body_parentid[b] == ghost_body}
+            for g in range(model.ngeom):
+                if model.geom_bodyid[g] in ghost_tree:
+                    model.geom_rgba[g, 3] = 0.0  # invisible
+
     logger = DataLogger(state_names=("x [m]", "theta [rad]", "x_dot [m/s]", "dtheta [rad/s]"),
                         output_names=("V [V]",))
 
     FALL_ANGLE = math.pi / 2.0     # rad, |theta| above this counts as fallen
     max_abs_theta = 0.0  # largest |theta| seen, to detect a fall
+
+    # Video: render offscreen from a fixed camera, in sim time (plays back at real speed)
+    video = None
+    if args.video or args.video_path:
+        video_path = args.video_path or os.path.join("logs", "videos", test_name,
+                                                     f"{run_name}.mp4")
+        os.makedirs(os.path.dirname(video_path) or ".", exist_ok=True)
+        video = VideoRecorder(model, video_path, camera=args.video_camera, fps=args.video_fps)
 
     # --- Main loop ---
     try:
@@ -543,6 +692,8 @@ if __name__ == "__main__":
                               f"V: {u:7.3f}")
 
                 # Step physics ONCE
+                if video is not None and data.time <= T_PLOT:
+                    video.maybe_capture(data)
                 apply_push(data.time)
                 mujoco.mj_step(model, data)
 
@@ -551,6 +702,8 @@ if __name__ == "__main__":
                     viewer.sync()
                     time.sleep(model.opt.timestep * 1)
     finally:
+        if video is not None:
+            video.close()
         if len(logger):
             metrics = logger.metrics()  # MSE against the logged reference
             logger.print_metrics(metrics)
@@ -563,10 +716,10 @@ if __name__ == "__main__":
                          R=np.array(logger._ref),
                          names=np.array(logger.state_names + logger.output_names))
             if not args.no_plot:
-                # Save plot, named by run time and mode, e.g. logs/run_20261207_170000_observer.png
-                os.makedirs(logger.log_dir, exist_ok=True)
-                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                plot_path = os.path.join(logger.log_dir, f"run_{stamp}_{run_tag}.png")
+                # Save plot, e.g. logs/plots/push10N/observer.png
+                plot_dir = os.path.join("logs", "plots", test_name)
+                os.makedirs(plot_dir, exist_ok=True)
+                plot_path = os.path.join(plot_dir, f"{run_name}.png")
                 spans = ([(args.push_time, args.push_time + args.push_duration,
                            f"push {args.push:g} N")] if args.push != 0.0 else None)
                 logger.plot(path=plot_path, t_max=T_PLOT, ylims=PLOT_YLIMS, metrics=metrics,

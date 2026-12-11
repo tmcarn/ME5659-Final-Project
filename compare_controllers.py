@@ -3,8 +3,12 @@ Run balancing_bot_env.py once per controller and tabulate MSE and int(u^2)dt.
 
 Edit RUNS / SCENARIOS below to change the comparison, then:
     python compare_controllers.py
-The table is printed and saved to logs/compare_<time>.md, and each scenario gets an
-overlay plot of all controllers, logs/compare_<time>_<scenario>.png
+Outputs (a re-run overwrites plots and videos of the same test and controller):
+    logs/tables/compare_<time>.md               all tables
+    logs/plots/<test>/<controller>.png          one plot per run
+    logs/plots/<test>/all_controllers.png       overlay of all controllers
+    logs/videos/<test>/<controller>.mp4         one video per run
+where <test> is e.g. balance, step1m_ramp1s or push10N.
 """
 
 import os
@@ -18,16 +22,18 @@ import numpy as np
 
 # Table row name -> extra arguments for balancing_bot_env.py
 RUNS = {
+    "Cascade PID": ["--controller", "pid"],
     "Direct feedback": ["--controller", "direct"],
     "Luenberger observer": ["--controller", "observer"],
     "Disturbance observer": ["--controller", "disturbance"],
     "Integral action": ["--controller", "integral"],
 }
+
 # Scenario name -> arguments shared by every controller in that scenario.
 # Each scenario produces its own table.
 SCENARIOS = {
     "Balancing": ["--t-plot", "5"],
-    "Reference tracking (1 m ramp over 4 s)": ["--step", "1.0", "--ramp-time", "1",
+    "Reference tracking (1 m ramp over 1 s)": ["--step", "1.0", "--ramp-time", "1",
                                                "--t-plot", "5"],
     "Standard push (10 N for 0.1 s at t = 1 s)": ["--push", "10", "--push-duration", "0.1",
                                                   "--push-time", "1", 
@@ -40,13 +46,23 @@ PUSH_DURATION = 0.1   # s
 PUSH_LO, PUSH_HI = 0.0, 15.0
 PUSH_TOL = 0.25       # N, stop when the bracket is this narrow
 
+# Record a video of every scenario run (not the max push search), saved as
+# logs/videos/<test>/<controller>.mp4
+RECORD_VIDEO = True
 
-def run(args, common, data_path=None):
+
+def run(args, common, data_path=None, video=False):
     """Run one sim and parse the metrics it prints: {"MSE x [m]": ..., "effort": ...}.
-    If data_path is given, the time histories are also saved there (.npz)."""
+    If data_path is given, the time histories are also saved there (.npz). The sim
+    saves its own plot to logs/plots/<test>/ and, with video=True, its video to
+    logs/videos/<test>/; <test> is returned under the key "test"."""
     cmd = [sys.executable, "balancing_bot_env.py", *args, *common, "--headless"]
     if data_path:
         cmd += ["--save-data", data_path]
+    if video:
+        cmd += ["--video"]
+        if "--step" in common:  # robot travels: use the wide camera
+            cmd += ["--video-camera", "side_wide"]
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
     metrics = {f"MSE {name}": float(val)
                for name, val in re.findall(r"^\s*MSE (.+?)\s+([-\d.e+]+)$", out, re.M)}
@@ -54,6 +70,8 @@ def run(args, common, data_path=None):
     if effort:
         metrics["int(u^2)dt"] = float(effort.group(1))
     metrics["fell"] = "FELL" in out
+    test = re.search(r"^Test: (\S+)", out, re.M)
+    metrics["test"] = test.group(1) if test else "unknown"
     return metrics
 
 
@@ -80,7 +98,7 @@ def max_push(args, lo=PUSH_LO, hi=PUSH_HI, tol=PUSH_TOL):
 
 def make_table(title, common, results):
     """Markdown table for one scenario."""
-    columns = [c for c in next(iter(results.values())).keys() if c != "fell"]
+    columns = [c for c in next(iter(results.values())).keys() if c not in ("fell", "test")]
     lines = [f"## {title}", f"Args: {' '.join(common)}", "",
              "| Controller | " + " | ".join(columns) + " |",
              "|---" * (len(columns) + 1) + "|"]
@@ -132,28 +150,25 @@ def plot_overlay(title, common, data, path):
     print(f"Saved overlay plot to {path}")
 
 
-def slug(text):
-    """Short file-name-safe version of a scenario title."""
-    return re.sub(r"[^a-z0-9]+", "_", text.lower().split("(")[0]).strip("_")
-
-
 def compare(runs=RUNS, scenarios=SCENARIOS):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    os.makedirs("logs", exist_ok=True)
     results, tables = {}, []
     with tempfile.TemporaryDirectory() as tmp:
         for s, (title, common) in enumerate(scenarios.items()):
             results[title], data = {}, {}
             for c, (name, args) in enumerate(runs.items()):
                 data_path = os.path.join(tmp, f"{s}_{c}.npz")
-                results[title][name] = run(args, common, data_path)
+                results[title][name] = run(args, common, data_path, video=RECORD_VIDEO)
                 if os.path.exists(data_path):
                     data[name] = dict(np.load(data_path))
             tables.append(make_table(title, common, results[title]))
             print(tables[-1] + "\n")
             if data:
-                plot_overlay(title, common, data,
-                             os.path.join("logs", f"compare_{stamp}_{slug(title)}.png"))
+                # Next to the per-controller plots of the same test
+                test = next(iter(results[title].values()))["test"]
+                plot_dir = os.path.join("logs", "plots", test)
+                os.makedirs(plot_dir, exist_ok=True)
+                plot_overlay(title, common, data, os.path.join(plot_dir, "all_controllers.png"))
 
     # Max push each controller survives
     lines = [f"## Max push (forward, {PUSH_DURATION:g} s at t = 2 s)", "",
@@ -167,7 +182,8 @@ def compare(runs=RUNS, scenarios=SCENARIOS):
     tables.append("\n".join(lines))
     print(tables[-1] + "\n")
 
-    path = os.path.join("logs", f"compare_{stamp}.md")
+    os.makedirs(os.path.join("logs", "tables"), exist_ok=True)
+    path = os.path.join("logs", "tables", f"compare_{stamp}.md")
     with open(path, "w") as f:
         f.write("\n\n".join(tables) + "\n")
     print(f"Saved to {path}")
